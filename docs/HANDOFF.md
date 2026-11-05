@@ -178,6 +178,10 @@ stats and plots on it, kept separate from the plan and Smooth features.
     on bests since ACH_SINCE. Best efforts are the fastest stretch within any run (moving time).
     Speed Surprise = a run's average pace beats your best 5K pace. `records` (all-time and since)
     is in achievements.json and shown as a Records panel on the achievements page.
+- **Street map behind routes (2026-11-05, branch `run-basemap`):** `GET /streets/<s>,<w>,<n>,<e>` reads
+  `cache/mapstore.sqlite` only (no Overpass): major roads, streets and paths, without sidewalks, crossings,
+  steps, service roads or tunnels; less detail above 8 and 20 km. About 170 kB raw / 53 kB gzipped for a
+  Manhattan 5K. Mile Marker's run page asks for the visible box and draws it faintly under the route.
 - **Later:** calendar heatmap, backlog sync (also needed for PRs).
 
 ## Smashrun's ten-year limit (learned the hard way, 2026-11-05)

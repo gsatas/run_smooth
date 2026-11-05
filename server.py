@@ -20,6 +20,8 @@ from Smashrun:
     GET  /runs/sync        the latest sync job, or {"status": "never"}
     GET  /runs             the index: one summary row per run, newest first
     GET  /runs/<id>        the run's full Smashrun activity JSON, as saved
+    GET  /streets/<s>,<w>,<n>,<e>  a light street map for that box, from the local map store
+                           (smoothrun/basemap.py), drawn behind a run's route. gzip if asked.
     GET  /achievements     every achievement with what you've earned and your progress
                            (smoothrun/achievements.py; recomputed after each sync)
 
@@ -28,6 +30,7 @@ the local map, but the Overpass fallback can take minutes). Only recent jobs are
 Writes are refused without a passphrase file on the server.
 Listens on the Docker network only; Mile Marker forwards requests to it.
 """
+import gzip
 import hashlib
 import hmac
 import json
@@ -46,7 +49,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from smoothrun import achievements, mirror, pipeline, report, weather
+from smoothrun import achievements, basemap, mirror, pipeline, report, weather
 from smoothrun import smashrun as S
 
 HOST = os.environ.get("HOST", "127.0.0.1")
@@ -401,6 +404,8 @@ class Handler(BaseHTTPRequestHandler):
                                         "mapstore": os.path.isfile(os.path.join(CACHE_DIR, "mapstore.sqlite"))})
         if path == "/runs" or path.startswith("/runs/"):
             return self.get_runs(path)
+        if path.startswith("/streets/"):
+            return self.get_streets(path)
         if path == "/achievements":
             try:
                 return self.send_json(200, achievements.load())
@@ -426,6 +431,30 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "image/png")
         self.send_header("Cache-Control", "private, max-age=3600")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def get_streets(self, path):
+        m = re.match(r"^/streets/(-?\d{1,3}(?:\.\d{1,6})?),(-?\d{1,3}(?:\.\d{1,6})?),"
+                     r"(-?\d{1,3}(?:\.\d{1,6})?),(-?\d{1,3}(?:\.\d{1,6})?)$", path)
+        if not m:
+            return self.send_json(404, {"error": "Not found."})
+        try:
+            body = basemap.streets(*(float(v) for v in m.groups()))
+        except ValueError as e:
+            return self.send_json(400, {"error": "That map box isn't usable (%s)." % e})
+        except Exception:
+            traceback.print_exc()
+            return self.send_json(500, {"error": "The street map couldn't be read."})
+        data = json.dumps(body, separators=(",", ":")).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        # The map store only changes when it's rebuilt, so the browser can keep this a while.
+        self.send_header("Cache-Control", "private, max-age=86400")
+        if "gzip" in (self.headers.get("Accept-Encoding") or ""):
+            data = gzip.compress(data, 6)
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

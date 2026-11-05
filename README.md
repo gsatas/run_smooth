@@ -99,7 +99,7 @@ python -m smoothrun.mirror rebuild                      # recompute index.json f
 python -m smoothrun.mirror import <folder>               # add older runs from saved activity .json files
 ```
 
-Achievements (`smoothrun/achievements.py`, rules in `achievements/catalog.json`) are recomputed from the copy after each sync and served at `GET /achievements`. The service serves `GET /runs`, `GET /runs/<id>`, `GET /runs/sync` and `POST /runs/sync`; Mile
+Achievements (`smoothrun/achievements.py`, rules in `achievements/catalog.json`) are recomputed from the copy after each sync and served at `GET /achievements`. The service serves `GET /runs`, `GET /runs/<id>`, `GET /runs/sync` and `POST /runs/sync`, plus `GET /streets/<s>,<w>,<n>,<e>` (`smoothrun/basemap.py`: a light street map from the local map store, drawn faintly behind a run's route; gzip if asked, nothing fetched from the internet); Mile
 Marker forwards them as `/api/runs/...`.
 
 ## How it works
