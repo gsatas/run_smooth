@@ -12,7 +12,14 @@ numbers and plots; it never changes Smashrun. Replace and restore do, and need t
                            save it. Never returned or logged.
     GET  /jobs/<id>        job status, and the result when it's done
     GET  /jobs/<id>/pace.png, /jobs/<id>/map.png
-    GET  /healthz
+    GET  /healthz          also says whether Strava is set up and connected ("strava")
+
+Strava (smoothrun/strava.py), all but exchange need the passphrase:
+    POST /strava/connect   {"redirect_uri": "...", "passphrase"} -> {"url": Strava's approval page}
+    POST /strava/exchange  {"code", "state", "scope"}: finish connecting after Strava sends you back
+    POST /strava/disconnect {"passphrase"}
+    POST /strava/post      {"activity_id", "is_race", "passphrase"} -> 202 a job posting the run as it
+                           is in the run copy (or on Smashrun, if not copied yet). Once per run.
 
 The local copy of your runs (smoothrun/mirror.py), for Mile Marker's stats. Sync only reads
 from Smashrun:
@@ -49,7 +56,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from smoothrun import achievements, basemap, mirror, pipeline, report, weather
+from smoothrun import achievements, basemap, mirror, pipeline, report, strava, weather
 from smoothrun import smashrun as S
 
 HOST = os.environ.get("HOST", "127.0.0.1")
@@ -69,6 +76,7 @@ jobs = {}                 # id -> dict, insertion-ordered
 jobs_lock = threading.RLock()   # reentrant: post_replace calls add_job while holding it
 work = queue.Queue()
 failures = []             # times of recent wrong passphrases
+strava_states = {}        # OAuth state -> time issued, for the Strava sign-in
 failures_lock = threading.Lock()
 MAX_FAILURES, FAILURE_WINDOW = 5, 600
 
@@ -205,7 +213,13 @@ def preview(job):
             "km": {"recorded": split_rows(t, rec, 1000.0), "smoothed": split_rows(t, new_track, 1000.0)},
         },
         "plots": plots,
+        "strava": _strava_info(aid, original.get("startDateTimeLocal")),
     }
+
+
+def _strava_info(aid, start):
+    done = strava.posted_for(aid, start)
+    return {"strava_id": done["strava_id"], "link": strava.link(done["strava_id"])} if done else None
 
 
 SEEN_KEYS = ("startDateTimeLocal", "distance", "duration", "externalId")
@@ -281,7 +295,23 @@ def sync_runs(job):
     return result
 
 
-RUNNERS = {"preview": (preview, "Smoothing failed"), "replace": (replace, "The replace failed"),
+def post_strava(job):
+    """Post a run to Strava as it is now: the run copy's version (smoothed, after a replace or a
+    keep-local), or Smashrun's if the copy doesn't have it yet."""
+    aid = job["activity_id"]
+    a = mirror._read(os.path.join(mirror.MIRROR_DIR, "activities", "%d.json" % aid))
+    if a is None:
+        job["step"] = "Fetching the run from Smashrun"
+        a = S.Client(TOKEN_FILE).get(aid)
+    log("post %d to Strava" % aid)
+    tmp = os.path.join(OUTPUT_DIR, job["id"])
+    os.makedirs(tmp, exist_ok=True)
+    out = strava.post(a, is_race=job.get("is_race") or bool(a.get("isRace")),
+                      step=lambda x: job.__setitem__("step", x), tmp_dir=tmp)
+    return dict(out, activity_id=aid, distance_m=float(a.get("distance") or 0) * 1000.0)
+
+
+RUNNERS = {"preview": (preview, "Smoothing failed"), "strava": (post_strava, "Posting to Strava failed"), "replace": (replace, "The replace failed"),
            "restore": (restore, "The restore failed"), "sync": (sync_runs, "The sync failed")}
 
 
@@ -299,6 +329,9 @@ def worker():
             job["error"] = "Smashrun rejected the token. Personal tokens expire about every 60 days."
         except S.SmashrunError as e:
             job["status"], job["error"] = "error", str(e)
+        except strava.StravaError as e:
+            job["status"], job["error"] = "error", str(e)
+            job["strava_reconnect"] = isinstance(e, strava.NotConnected)
         except FileNotFoundError as e:
             if e.filename == TOKEN_FILE:
                 job["status"], job["error"] = "error", "The Smashrun token file is missing on the server."
@@ -334,7 +367,8 @@ def latest_sync():
 
 
 def public(job):
-    keys = ("id", "kind", "status", "step", "activity_id", "error", "token_expired", "result", "created", "finished")
+    keys = ("id", "kind", "status", "step", "activity_id", "error", "token_expired", "strava_reconnect", "result",
+            "created", "finished")
     return {k: job[k] for k in keys if k in job}
 
 
@@ -401,7 +435,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/healthz":
             return self.send_json(200, {"ok": True, "token": os.path.isfile(TOKEN_FILE), "writes": writes_enabled(),
-                                        "mapstore": os.path.isfile(os.path.join(CACHE_DIR, "mapstore.sqlite"))})
+                                        "mapstore": os.path.isfile(os.path.join(CACHE_DIR, "mapstore.sqlite")),
+                                        "strava": strava.status()})
         if path == "/runs" or path.startswith("/runs/"):
             return self.get_runs(path)
         if path.startswith("/streets/"):
@@ -463,7 +498,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/runs":
             index = mirror.load()
             wx = weather.saved()   # Open-Meteo's hours, for runs Smashrun has no weather for
+            on_strava = strava.posted()
+            by_start = {v.get("start"): v["strava_id"] for v in on_strava.values() if v.get("start")}
             for row in index.get("runs", []):
+                sid = (on_strava.get(str(row["id"])) or {}).get("strava_id") or by_start.get(row.get("start"))
+                if sid:
+                    row["strava_id"] = sid
                 if wx.get(str(row["id"])):
                     row["wx"] = wx[str(row["id"])]
             return self.send_json(200, index)
@@ -487,7 +527,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
-        if path not in ("/preview", "/replace", "/restore", "/token", "/runs/sync", "/keep-local", "/undo-local"):
+        if path not in ("/preview", "/replace", "/restore", "/token", "/runs/sync", "/keep-local", "/undo-local",
+                        "/strava/connect", "/strava/exchange", "/strava/disconnect", "/strava/post"):
             return self.send_json(404, {"error": "Not found."})
         if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
             return self.send_json(415, {"error": "Send JSON."})
@@ -500,6 +541,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
         except ValueError:
             return self.send_json(400, {"error": "The request body must be a JSON object."})
+        if path.startswith("/strava/"):
+            return self.post_strava(path, body)
         if path == "/replace":
             return self.post_replace(body)
         if path in ("/keep-local", "/undo-local"):
@@ -525,6 +568,52 @@ class Handler(BaseHTTPRequestHandler):
         except S.SmashrunError as e:
             return self.send_json(400, {"error": str(e)})
         return self.send_json(202, public(add_job(link=link)))
+
+    def post_strava(self, path, body):
+        if path == "/strava/exchange":
+            state = str(body.get("state") or "")
+            with jobs_lock:
+                issued = strava_states.pop(state, None)
+            if not issued or time.time() - issued > 900:
+                return self.send_json(400, {"error": "That Strava sign-in has expired. Connect again."})
+            code = str(body.get("code") or "")
+            if not re.fullmatch(r"[0-9A-Za-z]{10,100}", code):
+                return self.send_json(400, {"error": "Strava didn't send back a usable code. Connect again."})
+            try:
+                return self.send_json(200, strava.exchange(code, str(body.get("scope") or "")))
+            except strava.StravaError as e:
+                return self.send_json(502, {"error": str(e)})
+        problem = passphrase_problem(body.get("passphrase"))
+        if problem:
+            return self.send_json(problem[0], {"error": problem[1]})
+        if path == "/strava/connect":
+            uri = str(body.get("redirect_uri") or "")
+            if not re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d{1,5})?/[^\s#]{0,200}", uri):
+                return self.send_json(400, {"error": "That return address isn't usable."})
+            state = secrets.token_urlsafe(18)
+            with jobs_lock:
+                now = time.time()
+                for k in [k for k, t in strava_states.items() if now - t > 900]:
+                    del strava_states[k]
+                strava_states[state] = now
+            try:
+                return self.send_json(200, {"url": strava.authorize_url(uri, state)})
+            except strava.StravaError as e:
+                return self.send_json(409, {"error": str(e)})
+        if path == "/strava/disconnect":
+            return self.send_json(200, strava.disconnect())
+        try:
+            aid = int(body.get("activity_id"))
+        except (TypeError, ValueError):
+            return self.send_json(400, {"error": "Which run? Send its activity_id."})
+        st = strava.status()
+        if not st["connected"]:
+            return self.send_json(409, {"error": "Connect Strava first."})
+        with jobs_lock:   # one post per run at a time
+            busy = next((j for j in jobs.values() if j["kind"] == "strava" and j.get("activity_id") == aid
+                         and j["status"] in ("queued", "running")), None)
+            job = busy or add_job("strava", activity_id=aid, is_race=body.get("is_race") is True)
+        return self.send_json(202, public(job))
 
     def post_local(self, path, body):
         """Use a preview's smoothed run in the run copy only (or undo that). Smashrun isn't touched."""

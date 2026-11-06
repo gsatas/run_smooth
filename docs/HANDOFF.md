@@ -182,6 +182,17 @@ stats and plots on it, kept separate from the plan and Smooth features.
   `cache/mapstore.sqlite` only (no Overpass): major roads, streets and paths, without sidewalks, crossings,
   steps, service roads or tunnels; less detail above 8 and 20 km. About 170 kB raw / 53 kB gzipped for a
   Manhattan 5K. Mile Marker's run page asks for the visible box and draws it faintly under the route.
+- **Strava posting (2026-11-05, branch `strava`):** `smoothrun/strava.py`. The user's own Strava API app
+  (Strava now needs a subscription for this; the user has one). Client ID and secret are in
+  `~/.config/mile_marker/strava_client_id` / `strava_client_secret`; OAuth tokens in `strava_token.json`
+  there (its own writable bind mount, written in place; create it empty with mode 600 before starting).
+  Callback domain `appa.tail90b028.ts.net`; Mile Marker is at `:8443` and finishes the sign-in from
+  `?strava=1&code=…` (`POST /strava/exchange`, checked against a state from `/strava/connect`). Secrets
+  only reach curl via `-K -` on stdin. A run is posted as TCX built from the run copy's activity (the
+  smoothed one after a replace), once: `mirror/strava.json` maps Smashrun ID (and start time, since a
+  replace can change the ID) to the Strava activity. Strava's API can't edit tracks or delete
+  activities, and answers a same-time upload as a duplicate (we record that ID). Races get
+  `workout_type=1`. The phone does not post to Strava itself, so there's nothing to clash with.
 - **Later:** calendar heatmap, backlog sync (also needed for PRs).
 
 ## Smashrun's ten-year limit (learned the hard way, 2026-11-05)
