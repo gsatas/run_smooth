@@ -186,7 +186,7 @@ stats and plots on it, kept separate from the plan and Smooth features.
   (Strava now needs a subscription for this; the user has one). Client ID and secret are in
   `~/.config/mile_marker/strava_client_id` / `strava_client_secret`; OAuth tokens in `strava_token.json`
   there (its own writable bind mount, written in place; create it empty with mode 600 before starting).
-  Callback domain `appa.tail90b028.ts.net`; Mile Marker is at `:8443` and finishes the sign-in from
+  Callback domain `appa.tail90b028.ts.net`; Mile Marker is at `:8443` and finishes the sign-in (in Settings) from
   `?strava=1&code=…` (`POST /strava/exchange`, checked against a state from `/strava/connect`). Secrets
   only reach curl via `-K -` on stdin. A run is posted as TCX built from the run copy's activity (the
   smoothed one after a replace), once: `mirror/strava.json` maps Smashrun ID (and start time, since a
