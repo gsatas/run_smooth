@@ -124,7 +124,7 @@ def smashrun_mode(args):
     show("smashrun_%d" % aid, run.start, run.t, rec, out, args.units)
     rec_v = np.r_[0, np.diff(rec) / np.maximum(np.diff(run.t), 1e-3)]
     plots("smashrun_%d" % aid, run.t, run.cadence, rec_v, out)
-    new = S.smoothed_activity(original, out.lat, out.lon, out.dist)
+    new = S.smoothed_activity(original, out.lat, out.lon, out.dist, route=out.route_at)
     return write_back(args, client, aid, new, bpath, original["distance"], out.distance)
 
 

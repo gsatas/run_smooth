@@ -156,10 +156,13 @@ def preview(job):
     out = pipeline.run(run.t, run.lat, run.lon, run.cadence, cache_dir=CACHE_DIR)
     rec = np.maximum.accumulate(np.nan_to_num(run.dist_km * 1000.0))
     # What Smashrun would end up with after a replace (pauses settled, distance non-decreasing).
-    new = S.smoothed_activity(original, out.lat, out.lon, out.dist)
+    new = S.smoothed_activity(original, out.lat, out.lon, out.dist, route=out.route_at)
     new_track = np.array([np.nan if x is None else x for x in
                           new["recordingValues"][new["recordingKeys"].index("distance")]], float) * 1000 \
         if "distance" in new["recordingKeys"] else np.asarray(out.dist)
+    # Filling GPS gaps adds samples, so the smoothed splits use the new activity's own clock.
+    new_t = np.array([np.nan if x is None else x for x in
+                      new["recordingValues"][new["recordingKeys"].index("clock")]], float)
 
     job["step"] = "Drawing the plots"
     folder = os.path.join(OUTPUT_DIR, job["id"])
@@ -209,8 +212,8 @@ def preview(job):
         "pauses": {"recorded": len(old_pauses), "kept": len(new["pauseIndexes"])},
         "moving_s": float(new["duration"]),
         "splits": {
-            "mi": {"recorded": split_rows(t, rec, report.MILE), "smoothed": split_rows(t, new_track, report.MILE)},
-            "km": {"recorded": split_rows(t, rec, 1000.0), "smoothed": split_rows(t, new_track, 1000.0)},
+            "mi": {"recorded": split_rows(t, rec, report.MILE), "smoothed": split_rows(new_t, new_track, report.MILE)},
+            "km": {"recorded": split_rows(t, rec, 1000.0), "smoothed": split_rows(new_t, new_track, 1000.0)},
         },
         "plots": plots,
         "strava": _strava_info(aid, original.get("startDateTimeLocal")),

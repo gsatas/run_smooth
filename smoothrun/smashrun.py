@@ -179,8 +179,42 @@ def settle_pauses(t, dist_m, candidates, stopped_speed=0.5):
     return keep, d, moving
 
 
-def smoothed_activity(original, lat, lon, dist_m):
-    """A new activity: the original with the track replaced and headline distance updated."""
+FILL_STEP_M = 10.0   # most metres between drawn points after filling GPS gaps
+
+
+def _fill_gaps(t, dist_m, pauses, step_m=FILL_STEP_M):
+    """Where the phone recorded sparsely (20-60 s apart), points joined by straight lines cut
+    across the route's bends. Returns fractional sample positions (original sample i at i) with
+    extra positions wherever consecutive samples are more than step_m apart along the route.
+    Never inside a recorded pause, and only at whole seconds strictly between the two samples."""
+    pos = [0.0]
+    pause_set = set(int(i) for i in pauses)
+    for i in range(1, len(t)):
+        gap_m, gap_s = dist_m[i] - dist_m[i - 1], t[i] - t[i - 1]
+        if i not in pause_set and np.isfinite(gap_m) and np.isfinite(gap_s) and gap_m > step_m:
+            k = min(int(np.ceil(gap_m / step_m)) - 1, int(np.ceil(gap_s)) - 1)
+            secs = sorted(set(np.round(t[i - 1] + gap_s * np.arange(1, k + 1) / (k + 1)).tolist()))
+            pos += [i - 1 + (s - t[i - 1]) / gap_s for s in secs if t[i - 1] < s < t[i]]
+        pos.append(float(i))
+    return np.asarray(pos)
+
+
+def _at(values, pos):
+    """A recording channel at fractional positions: linear between its two neighbours, None
+    when either is missing."""
+    v = np.array([np.nan if x is None else x for x in values], float)
+    i = np.minimum(np.floor(pos).astype(int), len(v) - 1)
+    j = np.minimum(i + 1, len(v) - 1)
+    f = pos - i
+    out = v[i] * (1 - f) + v[j] * f
+    out[f == 0] = v[i][f == 0]
+    return out
+
+
+def smoothed_activity(original, lat, lon, dist_m, route=None):
+    """A new activity: the original with the track replaced and headline distance updated.
+    route(d) -> (lat, lon) along the matched route; given it, sparse stretches of the track get
+    extra points so the drawn line follows the path instead of cutting corners."""
     a = json.loads(json.dumps(original))
     keys = a["recordingKeys"]
     vals = [list(v) for v in a["recordingValues"]]
@@ -189,7 +223,21 @@ def smoothed_activity(original, lat, lon, dist_m):
         vals[keys.index(key)] = [None if not np.isfinite(x) else round(float(x), nd) for x in arr]
 
     t = np.array([np.nan if x is None else x for x in vals[keys.index("clock")]], float)
-    pauses, dist_m, moving = settle_pauses(t, dist_m, original.get("pauseIndexes") or [])
+    candidates = original.get("pauseIndexes") or []
+    if route is not None:
+        pos = _fill_gaps(t, np.asarray(dist_m, float), candidates)
+        if len(pos) > len(t):
+            orig = {int(p): k for k, p in enumerate(pos) if p == int(p)}
+            dist_m = _at(list(dist_m), pos)
+            lat, lon = route(dist_m)
+            for k, key in enumerate(keys):
+                if key not in ("latitude", "longitude", "distance"):
+                    nd = 0 if all(x is None or float(x).is_integer() for x in vals[k]) else 2
+                    vals[k] = [None if not np.isfinite(x) else (int(round(x)) if nd == 0 else round(float(x), nd))
+                               for x in _at(vals[k], pos)]
+            candidates = [orig[int(i)] for i in candidates if int(i) in orig]
+            t = _at(list(t), pos)
+    pauses, dist_m, moving = settle_pauses(t, dist_m, candidates)
     put("latitude", lat, 7)
     put("longitude", lon, 7)
     if "distance" in keys:

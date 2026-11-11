@@ -23,6 +23,16 @@ class Output:
     def distance(self):
         return float(self.dist[-1])
 
+    def route_at(self, d):
+        """(lat, lon) at distances d along the run (same scale as self.dist), following the
+        matched route. Without map matching there is no route, so None."""
+        if self.match is None:
+            return None
+        s = np.asarray(d, float) + self.along.s[0]
+        x = np.interp(s, self.match.route_s, self.match.route_xy[:, 0])
+        y = np.interp(s, self.match.route_s, self.match.route_xy[:, 1])
+        return to_latlon(x, y, self.smoothed.info["lat0"], self.smoothed.info["lon0"])
+
 
 def run(t, lat, lon, cadence=None, use_map=True, use_cadence=True, cache_dir="cache"):
     """t: seconds; lat/lon: degrees (NaN where missing); cadence: strides/min or None."""
