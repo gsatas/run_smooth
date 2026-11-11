@@ -27,7 +27,7 @@ from smoothrun import mirror, places, weather
 MILE = 1609.344
 FT = 0.3048
 FACTS_VERSION = 7
-RESULT_VERSION = 8
+RESULT_VERSION = 9
 CATALOG = os.environ.get("ACH_CATALOG",
                          os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                       "achievements", "catalog.json"))
@@ -1187,6 +1187,89 @@ def _behind(aid, fn, ok, runs, lo, lv):
     return ([r["id"] for r in keep] if len(keep) <= SHOW_RUNS else None), len(keep)
 
 
+# ---------------------------------------------------------------- details for record achievements
+# What the achievement's page shows beyond the runs: the bests involved, as rows of
+# {key, t, prev, prev_date, date, run}, with a heading and a note.
+
+def _pr_row(e, **extra):
+    return {"key": e["key"], "t": e["t"], "prev": e.get("prev"), "prev_date": e.get("prev_date"),
+            "date": e["date"], "run": e["run"], **extra}
+
+
+def _current_bests(events):
+    best = {}
+    for e in events:
+        best[e["key"]] = e
+    return [best[k] for k in PR_KEYS if k in best]
+
+
+def _best_window(events, days, distinct):
+    """The events in the window of `days` days with the most of them (or distinct distances),
+    latest window on ties; with distinct, each distance's last improvement in it."""
+    top, win_at = [], None
+    for i, e in enumerate(events):
+        win = [x for x in events[i:] if _days_between(e["date"], x["date"]) < days]
+        n = len({x["key"] for x in win}) if distinct else len(win)
+        if win and n >= (len({x["key"] for x in top}) if distinct else len(top)):
+            top, win_at = win, e["date"]
+    if distinct:
+        last = {}
+        for x in top:
+            last[x["key"]] = x
+        top = sorted(last.values(), key=lambda x: x["date"])
+    return top, win_at
+
+
+def _window_detail(events, days, distinct, need, what):
+    top, start = _best_window(events, days, distinct)
+    if not top:
+        return {"title": "Your bests", "rows": [], "note": "No improvements yet: the first time at a distance sets the best to beat."}
+    until = (_d(start) + timedelta(days=days - 1)).isoformat()
+    have = len({x["key"] for x in top}) if distinct else len(top)
+    return {"title": "Best %d-day stretch" % days, "rows": [_pr_row(x) for x in top],
+            "window": {"days": days, "have": have, "need": need, "what": what, "start": start, "until": until,
+                       "open": have < need and until >= date.today().isoformat()}}
+
+
+def _stood_detail(rs, days):
+    ev = pr_events(rs)
+    hits = [e for e in ev if e["prev_date"] and _days_between(e["prev_date"], e["date"]) >= days]
+    if hits:
+        return {"title": "Bests that stood", "rows": [_pr_row(e, stood=_days_between(e["prev_date"], e["date"])) for e in hits]}
+    today = date.today().isoformat()
+    return {"title": "Your current bests", "note": "Beat one of these once it has stood %d days." % days,
+            "rows": [_pr_row(e, stood=_days_between(e["date"], today)) for e in _current_bests(ev)]}
+
+
+def _record_detail(rs, keys):
+    new = [e for e in _new_prs(rs) if e["key"] in keys]
+    if new:
+        return {"title": "New all-time bests", "rows": [_pr_row(e) for e in new]}
+    return {"title": "All-time bests to beat", "rows": [_pr_row(e) for e in _current_bests(pr_events(rs)) if e["key"] in keys]}
+
+
+def _improve_detail(rs, key, frac):
+    ev = [e for e in pr_events(rs, True) if e["key"] == key]
+    hits = [e for e in ev if (e["prev"] - e["t"]) / e["prev"] >= frac - 1e-9]
+    rows = [_pr_row(e, pct=round(100 * (e["prev"] - e["t"]) / e["prev"], 1)) for e in (hits or ev)]
+    return {"title": "Improvements" if hits else "Improvements so far", "rows": rows,
+            "note": None if hits or rows else "No improvements yet."}
+
+
+DETAIL = {
+    "pr_three_in_30": lambda rs: _window_detail(pr_events(rs, True), 30, True, 3, "distances"),
+    "5k_three_prs_60": lambda rs: _window_detail([e for e in pr_events(rs, True) if e["key"] == "5k"], 60, False, 3, "5K improvements"),
+    "pr_comeback_90": lambda rs: _stood_detail(rs, 90),
+    "pr_break_6months": lambda rs: _stood_detail(rs, 182), "pr_break_year": lambda rs: _stood_detail(rs, 365),
+    "pr_first_mile": lambda rs: _record_detail(rs, ("mile",)), "pr_5k": lambda rs: _record_detail(rs, ("5k",)),
+    "pr_10k": lambda rs: _record_detail(rs, ("10k",)), "pr_half": lambda rs: _record_detail(rs, ("half",)),
+    "pr_marathon": lambda rs: _record_detail(rs, ("marathon",)),
+    "pr_three_distances": lambda rs: _record_detail(rs, PR_KEYS), "pr_five_distances": lambda rs: _record_detail(rs, PR_KEYS),
+    "5k_improve_5pct": lambda rs: _improve_detail(rs, "5k", 0.05), "5k_improve_10pct": lambda rs: _improve_detail(rs, "5k", 0.10),
+    "10k_improve_5pct": lambda rs: _improve_detail(rs, "10k", 0.05),
+}
+
+
 def evaluate(catalog, runs, all_runs=None):
     """One result per first-cut catalog entry: levels reached (with date and run) and progress.
     Rules marked "all" look at all_runs (every run in the copy) instead of runs."""
@@ -1238,6 +1321,11 @@ def evaluate(catalog, runs, all_runs=None):
                     "earned": earned, "levels": levels if len(levels) > 1 else [],
                     "value": value, "next": nxt, "unit": rule["unit"], "lower": rule.get("lower", False),
                     "needs": missing})
+        if entry["id"] in DETAIL and not missing and runs:
+            try:
+                out[-1]["detail"] = DETAIL[entry["id"]](runs)
+            except Exception as e:   # a detail is a nicety; never lose the achievement over it
+                print("  achievements: no detail for %s: %s" % (entry["id"], e), flush=True)
         if hits is not None:   # per-run rules: every run that passed (newest MAX_HITS)
             out[-1].update(hits=hits[-MAX_HITS:], hits_total=len(hits))
     return out
