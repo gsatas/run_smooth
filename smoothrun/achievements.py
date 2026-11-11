@@ -27,7 +27,7 @@ from smoothrun import mirror, places, weather
 MILE = 1609.344
 FT = 0.3048
 FACTS_VERSION = 7
-RESULT_VERSION = 5
+RESULT_VERSION = 6
 CATALOG = os.environ.get("ACH_CATALOG",
                          os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                       "achievements", "catalog.json"))
@@ -1137,6 +1137,46 @@ def _levels(entry, rule):
     return [TARGETS.get(entry["id"], 1)]
 
 
+# The runs behind each earned level, for the achievement's own page. Totals use every run up to
+# the one that reached the level; other history rules (streaks, monthly totals, distinct days...)
+# use the fewest runs that still reach it. Lists longer than SHOW_RUNS are left as a count.
+SHOW_RUNS = 30
+MAX_HITS = 200     # per-run rules: the runs that passed, newest kept
+CUMULATIVE = {"runs_100", "runs_500", "runs_1000", "mountain_goat", "stairway_to_heaven"}
+
+
+def _behind(aid, fn, ok, runs, lo, lv):
+    """The runs that earned level lv, which runs[lo - 1] reached: (ids or None, count)."""
+    if aid.startswith("total_") or aid in CUMULATIVE:
+        return ([r["id"] for r in runs[:lo]] if lo <= SHOW_RUNS else None), lo
+
+    def reaches(rs):
+        try:
+            return bool(rs) and ok(fn(rs), lv)
+        except Exception:
+            return False
+    # The latest stretch that reaches the level by itself (a streak, a month...).
+    a, b = 0, lo - 1
+    while a < b:
+        mid = (a + b + 1) // 2
+        if reaches(runs[mid:lo]):
+            a = mid
+        else:
+            b = mid - 1
+    keep = runs[a:lo]
+    if len(keep) > 3 * SHOW_RUNS:
+        return None, len(keep)
+    # Then drop runs it doesn't need, oldest first, never the run that reached it.
+    i = 0
+    while i < len(keep) - 1:
+        trial = keep[:i] + keep[i + 1:]
+        if reaches(trial):
+            keep = trial
+        else:
+            i += 1
+    return ([r["id"] for r in keep] if len(keep) <= SHOW_RUNS else None), len(keep)
+
+
 def evaluate(catalog, runs, all_runs=None):
     """One result per first-cut catalog entry: levels reached (with date and run) and progress.
     Rules marked "all" look at all_runs (every run in the copy) instead of runs."""
@@ -1154,7 +1194,7 @@ def evaluate(catalog, runs, all_runs=None):
             continue
         levels = _levels(entry, rule)
         runs = every if rule.get("all") else recent
-        earned = []
+        earned, hits = [], None
         missing = rule["needs"]() if "needs" in rule else None
         if missing:
             value = None
@@ -1164,6 +1204,7 @@ def evaluate(catalog, runs, all_runs=None):
                 if len(hits) >= lv:
                     earned.append({"at": lv, "date": hits[int(lv) - 1]["date"], "run": hits[int(lv) - 1]["id"]})
             value = len(hits)
+            hits = [{"run": r["id"], "date": r["date"]} for r in hits]
         else:
             fn, lower = rule["value"], rule.get("lower", False)
             ok = (lambda v, t: v is not None and v < t) if lower else (lambda v, t: v is not None and v >= t - 1e-9)
@@ -1178,13 +1219,17 @@ def evaluate(catalog, runs, all_runs=None):
                         hi = mid
                     else:
                         lo = mid + 1
-                earned.append({"at": lv, "date": runs[lo - 1]["date"], "run": runs[lo - 1]["id"]})
+                ids, n = _behind(entry["id"], fn, ok, runs, lo, lv)
+                earned.append({"at": lv, "date": runs[lo - 1]["date"], "run": runs[lo - 1]["id"],
+                               "runs": ids, "count": n})
         nxt = next((lv for lv in levels if not any(e["at"] == lv for e in earned)), None)
         series, step = series_of(entry["id"])
         out.append({"id": entry["id"], "series": series, "series_step": step, "first": levels[0],
                     "earned": earned, "levels": levels if len(levels) > 1 else [],
                     "value": value, "next": nxt, "unit": rule["unit"], "lower": rule.get("lower", False),
                     "needs": missing})
+        if hits is not None:   # per-run rules: every run that passed (newest MAX_HITS)
+            out[-1].update(hits=hits[-MAX_HITS:], hits_total=len(hits))
     return out
 
 
