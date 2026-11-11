@@ -859,7 +859,7 @@
   "id": "pr_first_mile",
   "name": "First Fastest",
   "group": "Performance",
-  "description": "Set your first mile best. All runs count.",
+  "description": "Set an all-time mile best in a 2026 or later run.",
   "levels": [],
   "first_cut": true
  },
@@ -867,7 +867,7 @@
   "id": "pr_5k",
   "name": "5K Record",
   "group": "Performance",
-  "description": "Set a 5K best. All runs count.",
+  "description": "Set an all-time 5K best in a 2026 or later run.",
   "levels": [],
   "first_cut": true
  },
@@ -875,7 +875,7 @@
   "id": "pr_10k",
   "name": "10K Record",
   "group": "Performance",
-  "description": "Set a 10K best. All runs count.",
+  "description": "Set an all-time 10K best in a 2026 or later run.",
   "levels": [],
   "first_cut": true
  },
@@ -883,7 +883,7 @@
   "id": "pr_half",
   "name": "Half Marathon Record",
   "group": "Performance",
-  "description": "Set a half marathon best. All runs count.",
+  "description": "Set an all-time half marathon best in a 2026 or later run.",
   "levels": [],
   "first_cut": true
  },
@@ -891,7 +891,7 @@
   "id": "pr_marathon",
   "name": "Marathon Record",
   "group": "Performance",
-  "description": "Set a marathon best. All runs count.",
+  "description": "Set an all-time marathon best in a 2026 or later run.",
   "levels": [],
   "first_cut": true
  },
@@ -899,7 +899,7 @@
   "id": "pr_three_distances",
   "name": "Speedster",
   "group": "Performance",
-  "description": "Hold bests at 3 of the mile, 5K, 10K, half and marathon. All runs count.",
+  "description": "Set all-time bests at 3 of the mile, 5K, 10K, half and marathon, in 2026 or later runs.",
   "levels": [],
   "first_cut": true
  },
@@ -907,7 +907,7 @@
   "id": "pr_five_distances",
   "name": "Record Breaker",
   "group": "Performance",
-  "description": "Hold bests at the mile, 5K, 10K, half marathon and marathon. All runs count.",
+  "description": "Set all-time bests at the mile, 5K, 10K, half marathon and marathon, in 2026 or later runs.",
   "levels": [],
   "first_cut": true
  },
@@ -1123,7 +1123,7 @@
   "id": "pr_break_6months",
   "name": "Breakthrough",
   "group": "Performance",
-  "description": "Beat a best that had stood for 6 months. All runs count.",
+  "description": "Beat a 2026-or-later best that had stood for 6 months.",
   "levels": [],
   "first_cut": true
  },
@@ -1131,7 +1131,7 @@
   "id": "pr_break_year",
   "name": "Long Time Coming",
   "group": "Performance",
-  "description": "Beat a best that had stood for a year. All runs count.",
+  "description": "Beat a 2026-or-later best that had stood for a year.",
   "levels": [],
   "first_cut": true
  },

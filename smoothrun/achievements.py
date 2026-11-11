@@ -27,7 +27,7 @@ from smoothrun import mirror, places, weather
 MILE = 1609.344
 FT = 0.3048
 FACTS_VERSION = 7
-RESULT_VERSION = 7
+RESULT_VERSION = 8
 CATALOG = os.environ.get("ACH_CATALOG",
                          os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                       "achievements", "catalog.json"))
@@ -804,6 +804,12 @@ def _most_within(events, days, distinct=False):
     return best
 
 
+def _new_prs(rs):
+    """Bests measured against every run, but set by a run since ACH_SINCE: the old runs are the
+    bar to beat, and only the comeback can earn them."""
+    return [e for e in pr_events(rs) if e["date"] >= ACH_SINCE]
+
+
 def _stood(rs, days):
     return sum(1 for e in pr_events(rs) if e["prev_date"] and _days_between(e["prev_date"], e["date"]) >= days)
 
@@ -1029,15 +1035,16 @@ R.update({
     "waterfront_property": RUN(lambda r: _pl(r, "waterfront_m", 0) >= MILE),
     "tourist_season": RUN(lambda r: bool(_pl(r, "times_square"))),
     # Personal records. All-time ones use every run (back to 2014); the rest, the comeback since ACH_SINCE.
-    "pr_first_mile": ALL(HIST(lambda rs: sum(e["key"] == "mile" for e in pr_events(rs)), "records")),
-    "pr_5k": ALL(HIST(lambda rs: sum(e["key"] == "5k" for e in pr_events(rs)), "records")),
-    "pr_10k": ALL(HIST(lambda rs: sum(e["key"] == "10k" for e in pr_events(rs)), "records")),
-    "pr_half": ALL(HIST(lambda rs: sum(e["key"] == "half" for e in pr_events(rs)), "records")),
-    "pr_marathon": ALL(HIST(lambda rs: sum(e["key"] == "marathon" for e in pr_events(rs)), "records")),
-    "pr_three_distances": ALL(HIST(lambda rs: len({e["key"] for e in pr_events(rs)}), "distances")),
-    "pr_five_distances": ALL(HIST(lambda rs: len({e["key"] for e in pr_events(rs)}), "distances")),
-    "pr_break_6months": ALL(HIST(lambda rs: _stood(rs, 182), "records")),
-    "pr_break_year": ALL(HIST(lambda rs: _stood(rs, 365), "records")),
+    "pr_first_mile": ALL(HIST(lambda rs: sum(e["key"] == "mile" for e in _new_prs(rs)), "records")),
+    "pr_5k": ALL(HIST(lambda rs: sum(e["key"] == "5k" for e in _new_prs(rs)), "records")),
+    "pr_10k": ALL(HIST(lambda rs: sum(e["key"] == "10k" for e in _new_prs(rs)), "records")),
+    "pr_half": ALL(HIST(lambda rs: sum(e["key"] == "half" for e in _new_prs(rs)), "records")),
+    "pr_marathon": ALL(HIST(lambda rs: sum(e["key"] == "marathon" for e in _new_prs(rs)), "records")),
+    "pr_three_distances": ALL(HIST(lambda rs: len({e["key"] for e in _new_prs(rs)}), "distances")),
+    "pr_five_distances": ALL(HIST(lambda rs: len({e["key"] for e in _new_prs(rs)}), "distances")),
+    # A best that stood: only bests set since ACH_SINCE count (not a 2015 best beaten in 2019).
+    "pr_break_6months": HIST(lambda rs: _stood(rs, 182), "records"),
+    "pr_break_year": HIST(lambda rs: _stood(rs, 365), "records"),
     "pr_three_in_30": HIST(lambda rs: _most_within(pr_events(rs, True), 30, distinct=True), "distances"),
     "5k_improve_5pct": HIST(lambda rs: _improved_by(rs, "5k", 0.05), "records"),
     "5k_improve_10pct": HIST(lambda rs: _improved_by(rs, "5k", 0.10), "records"),

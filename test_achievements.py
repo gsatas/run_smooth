@@ -253,9 +253,16 @@ new = [pr(10, "2026-10-24T07:00", miles=3.15, moving=2280, mile=717, **{"5k": 22
 assert [e["key"] for e in A.pr_events(old)] == ["mile", "5k", "mile", "5k", "10k", "mile"]
 assert [(e["key"], e["run"]) for e in A.pr_events(new, True)] == [("mile", 11), ("5k", 11), ("mile", 12)]
 res = {x["id"]: x for x in A.evaluate(CAT, new, old + new)}
-assert earned(res, "pr_5k") == [(1, "2014-06-01", 1)] and earned(res, "pr_three_distances") == [(3, "2015-05-01", 3)]
-assert not res["pr_five_distances"]["earned"] and res["pr_five_distances"]["value"] == 3
-assert earned(res, "pr_break_year") == [(1, "2020-01-26", 4)] and earned(res, "pr_break_6months") == [(1, "2015-05-01", 3)]
+# All-time bests are measured against the old runs but only earned by new ones.
+assert not res["pr_5k"]["earned"] and not res["pr_first_mile"]["earned"] and res["pr_three_distances"]["value"] == 0
+fast = pr(14, "2026-12-01T07:00", mile=450, **{"5k": 1500})
+res2 = {x["id"]: x for x in A.evaluate(CAT, new + [fast], old + new + [fast])}
+assert earned(res2, "pr_first_mile") == [(1, "2026-12-01", 14)] and earned(res2, "pr_5k") == [(1, "2026-12-01", 14)]
+assert res2["pr_three_distances"]["value"] == 2 and not res2["pr_three_distances"]["earned"]
+# A best that stood: only 2026-on bests count, so 2015's mile beaten in 2020 doesn't.
+assert not res["pr_break_year"]["earned"] and not res["pr_break_6months"]["earned"]
+late = pr(15, "2027-06-01T07:00", mile=600)          # beats run 12's 2026-11-03 mile best after 7 months
+assert earned({x["id"]: x for x in A.evaluate(CAT, new + [late], old + new + [late])}, "pr_break_6months") == [(1, "2027-06-01", 15)]
 assert earned(res, "5k_improve_5pct") == [(1, "2026-10-31", 11)] and not res["5k_improve_10pct"]["earned"]
 assert earned(res, "speed_on_longest") == [(1, "2026-11-03", 12)]   # 3.2 mi, longest yet, and a mile best
 assert res["speed_surprise"]["value"] == 3 and earned(res, "speed_surprise") == [(1, "2026-10-31", 11)]  # 11:22/mi beat 12:13
