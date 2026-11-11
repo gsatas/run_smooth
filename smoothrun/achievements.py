@@ -27,7 +27,7 @@ from smoothrun import mirror, places, weather
 MILE = 1609.344
 FT = 0.3048
 FACTS_VERSION = 7
-RESULT_VERSION = 6
+RESULT_VERSION = 7
 CATALOG = os.environ.get("ACH_CATALOG",
                          os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                       "achievements", "catalog.json"))
@@ -1142,6 +1142,7 @@ def _levels(entry, rule):
 # use the fewest runs that still reach it. Lists longer than SHOW_RUNS are left as a count.
 SHOW_RUNS = 30
 MAX_HITS = 200     # per-run rules: the runs that passed, newest kept
+MAX_PREFIX = 400   # history rules: how far back to look for the first qualifying runs
 CUMULATIVE = {"runs_100", "runs_500", "runs_1000", "mountain_goat", "stairway_to_heaven"}
 
 
@@ -1155,7 +1156,8 @@ def _behind(aid, fn, ok, runs, lo, lv):
             return bool(rs) and ok(fn(rs), lv)
         except Exception:
             return False
-    # The latest stretch that reaches the level by itself (a streak, a month...).
+    # The latest stretch that reaches the level by itself (a streak, a month...): if even that
+    # is long, the answer is too, so don't search further.
     a, b = 0, lo - 1
     while a < b:
         mid = (a + b + 1) // 2
@@ -1163,17 +1165,18 @@ def _behind(aid, fn, ok, runs, lo, lv):
             a = mid
         else:
             b = mid - 1
-    keep = runs[a:lo]
-    if len(keep) > 3 * SHOW_RUNS:
-        return None, len(keep)
-    # Then drop runs it doesn't need, oldest first, never the run that reached it.
-    i = 0
-    while i < len(keep) - 1:
+    if lo - a > 3 * SHOW_RUNS:
+        return None, lo - a
+    # Then, from all runs so far (up to MAX_PREFIX), drop the ones it doesn't need, newest first
+    # and never the run that reached it, so what's left are the first qualifying runs (the first
+    # run in each state); a streak keeps the streak that earned it.
+    keep = list(runs[max(0, lo - MAX_PREFIX):lo]) if reaches(runs[max(0, lo - MAX_PREFIX):lo]) else list(runs[a:lo])
+    i = len(keep) - 2
+    while i >= 0:
         trial = keep[:i] + keep[i + 1:]
         if reaches(trial):
             keep = trial
-        else:
-            i += 1
+        i -= 1
     return ([r["id"] for r in keep] if len(keep) <= SHOW_RUNS else None), len(keep)
 
 
