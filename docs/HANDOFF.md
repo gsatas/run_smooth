@@ -203,6 +203,14 @@ stats and plots on it, kept separate from the plan and Smooth features.
   Max/resting HR and the Banister weighting are in Settings → About you (`hr_max`, `hr_rest`,
   `trimp_formula`); without them only GAP and the spike check show. Warm runs (75°F+ or dew point 60°F+)
   are marked, not corrected. Tests: `python test_training.py`.
+  Added the same day: **intensity zones** (easy < `hr_easy_max` or 80% of max, hard ≥ 90% of max; weekly
+  stacked minutes), **Central Park benchmarks** (Harlem Hill and Cat Hill climbs timed between fixed gates
+  taken from the 2026-11-21 loop, 50 m radius, ±25% length; clockwise passes are timed as `_down`
+  descents; full loops come from achievements' `cp_loop` in `mirror/facts.json`), and a **race predictor**
+  (Daniels–Gilbert VDOT from the best race in the last 120 days; a race averaging under 85% of max HR is
+  "below race effort" and its predictions are shown as a floor). The user's Bradenton race (2026-11-14) is
+  10.57 km as recorded (not a full 10K) and was run "somewhere in between" race and easy effort.
+  Parked until the user's running watch arrives: resting HR / HRV trends. Weekday-consistency chart: held.
 - **Later:** calendar heatmap, backlog sync (also needed for PRs).
 
 ## Smashrun's ten-year limit (learned the hard way, 2026-11-05)

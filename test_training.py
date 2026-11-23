@@ -59,4 +59,26 @@ with tempfile.TemporaryDirectory() as root:
     assert r["12"]["trimp_est"] and r["12"]["trimp"] > 0 and "trimp_est" not in r["10"]
     assert out["ref_hr"] == 150 and r["13"]["pace_at_ref_s_per_km"] > 0
     assert out["daily"][0][0] == "2026-10-01" and out["daily"][-1][0] == "2026-11-23"
+# VDOT matches Daniels' table: 30:40 for 5K is 30.0; VDOT 30 runs a 10K in about 63:46.
+assert abs(T.vdot(5000, 1840) - 30.0) < 0.1
+assert abs(T.race_time(30.0, 10000) - 3826) < 10
+
+# Zones: under 80% of max is easy, 90% and over hard.
+zs = {"hr_max": 200, "hr_rest": 60, "trimp_formula": "men", "easy_max": 160, "hard_min": 180}
+assert T.zones({"150": 600, "170": 300, "185": 60}, zs) == [600, 300, 60]
+
+# Harlem Hill: a straight track from the foot to the top is a climb; the other way, a descent.
+def through(gates, start, aid):
+    (la0, lo0), (la1, lo1) = gates
+    n = 200
+    a = act(aid, start, 0.6, 290, hr=150, n=n)
+    keys = a["recordingKeys"] + ["latitude", "longitude"]
+    a["recordingKeys"] = keys
+    a["recordingValues"] += [np.linspace(la0, la1, n).tolist(), np.linspace(lo0, lo1, n).tolist()]
+    return T.run_facts(a)["segments"]
+hh = T.SEGMENTS["harlem_hill"]
+up = through((hh["a"], hh["b"]), "2026-11-01T08:00:00-05:00", 20)
+down = through((hh["b"], hh["a"]), "2026-11-01T08:00:00-05:00", 21)
+assert [e["seg"] for e in up] == ["harlem_hill"] and [e["seg"] for e in down] == ["harlem_hill_down"], (up, down)
+assert abs(up[0]["secs"] - 290) < 30 and up[0]["hr_avg"] == 150
 print("all training tests passed")

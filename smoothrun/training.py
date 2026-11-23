@@ -34,8 +34,8 @@ import numpy as np
 from smoothrun import mirror, weather
 
 MM_DATA = os.environ.get("MM_DATA", "/data/mile_marker")
-RUN_VERSION = 1       # per-run cache format (training_runs.json)
-VERSION = 1           # GET /training format
+RUN_VERSION = 2       # per-run cache format (training_runs.json)
+VERSION = 2           # GET /training format
 WARMUP_S = 600        # left out of the steady part
 STEADY_MIN_S = 900    # steady time needed for pace at heart rate
 DECOUPLE_MIN_S = 2400
@@ -82,7 +82,82 @@ def _series(a):
 
     hr = None if a.get("isBadHR") else clean("heartRate", 30, 240)
     elev = None if a.get("isBadElevation") else clean("elevation", -500, 9000)
-    return {"t": t, "dt": dt, "d": d, "hr": hr, "elev": elev}
+    lat, lon = clean("latitude", -90, 90), clean("longitude", -180, 180)
+    if lat is not None and lon is not None:
+        nofix = ((lat == -1) & (lon == -1)) | ((lat == 0) & (lon == 0))
+        lat, lon = np.where(nofix, np.nan, lat), np.where(nofix, np.nan, lon)
+    return {"t": t, "dt": dt, "d": d, "hr": hr, "elev": elev, "lat": lat, "lon": lon}
+
+
+# ---------------------------------------------------------------- Central Park climbs
+# Fixed stretches timed whenever a run goes through them. Gates were taken from the 2026-11-21
+# full loop (counterclockwise, the park's usual direction): the foot and top of each climb. Going
+# clockwise the same stretch is a descent, timed separately ("<key>_down"). A pass counts when the
+# track comes within GATE_M of both gates, in order, and the distance between them is within 25%
+# of the reference.
+SEGMENTS = {
+    "harlem_hill": {"name": "Harlem Hill", "a": (40.79898, -73.95522), "b": (40.79711, -73.95700), "ref_m": 595, "climb_m": 24},
+    "cat_hill": {"name": "Cat Hill", "a": (40.77524, -73.96779), "b": (40.77918, -73.96540), "ref_m": 500, "climb_m": 16},
+}
+GATE_M = 50.0     # phone GPS under the trees can be 40 m off
+
+
+def _passes(dist):
+    """Index of the closest point in each stretch within GATE_M of a gate."""
+    near = dist <= GATE_M
+    out, i, n = [], 0, len(dist)
+    while i < n:
+        if not near[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and near[j]:
+            j += 1
+        out.append(i + int(np.argmin(dist[i:j])))
+        i = j
+    return out
+
+
+def segment_efforts(s):
+    if s["lat"] is None:
+        return []
+    ok = np.isfinite(s["lat"]) & np.isfinite(s["lon"])
+    if ok.sum() < 2:
+        return []
+    du, iu = np.unique(s["d"][ok], return_index=True)
+    if len(du) < 2:
+        return []
+    grid = np.arange(0.0, du[-1], 5.0)
+    la = np.interp(grid, du, s["lat"][ok][iu])
+    lo = np.interp(grid, du, s["lon"][ok][iu])
+    kx = 111320.0 * math.cos(math.radians(40.78))
+    gap = lambda g: np.hypot((lo - g[1]) * kx, (la - g[0]) * 110574.0)
+    tg = np.interp(grid, s["d"], s["t"])
+    out = []
+    for key, seg, rev in [(k, v, r) for k, v in SEGMENTS.items() for r in (False, True)]:
+        pa, pb = _passes(gap(seg["a"])), _passes(gap(seg["b"]))
+        if rev:
+            key, pa, pb = key + "_down", pb, pa
+        for ia in pa:
+            ib = next((b for b in pb if b > ia), None)
+            if ib is None:
+                continue
+            length = grid[ib] - grid[ia]
+            if not 0.75 * seg["ref_m"] <= length <= 1.25 * seg["ref_m"]:
+                continue
+            t0, t1 = float(tg[ia]), float(tg[ib])
+            if t1 - t0 <= 0:
+                continue
+            e = {"seg": key, "at_m": round(float(grid[ia])), "secs": round(t1 - t0, 1)}
+            if s["hr"] is not None:
+                m = (s["t"] >= t0) & (s["t"] <= t1) & np.isfinite(s["hr"])
+                end = (s["t"] >= t1 - 15) & (s["t"] <= t1 + 15) & np.isfinite(s["hr"])
+                if m.sum() >= 2:
+                    e["hr_avg"] = round(float(s["hr"][m].mean()), 1)
+                if end.any():
+                    e["hr_top"] = round(float(s["hr"][end].mean()), 1)
+            out.append(e)
+    return out
 
 
 def flat_distance(s, step=10.0, smooth_m=100.0):
@@ -115,7 +190,7 @@ def run_facts(a):
     """What a run contributes, independent of your heart-rate settings (cached per run)."""
     s = _series(a)
     out = {"v": RUN_VERSION, "updated": a.get("dateUpdatedUTC"), "humidity": mirror._num(a.get("humidity")), "moving_s": None, "gap_s_per_km": None,
-           "hr_hist": None, "hr_s": 0.0, "steady": None, "halves": None}
+           "hr_hist": None, "hr_s": 0.0, "steady": None, "halves": None, "segments": [], "cp_loop": None}
     if not s:
         return out
     t, d, dt = s["t"], s["d"], s["dt"]
@@ -124,6 +199,7 @@ def run_facts(a):
     fd = flat_distance(s)
     if fd[-1] > 0 and moving > 0:
         out["gap_s_per_km"] = round(float(moving / (fd[-1] / 1000.0)), 1)
+    out["segments"] = segment_efforts(s)
     hr = s["hr"]
     if hr is None:
         return out
@@ -200,7 +276,52 @@ def read_settings():
         rest = None
     formula = st.get("trimp_formula") if st.get("trimp_formula") in FORMULAS else None
     needs = [k for k, v in (("hr_max", mx), ("hr_rest", rest), ("trimp_formula", formula)) if v is None]
-    return {"hr_max": mx, "hr_rest": rest, "trimp_formula": formula, "needs": needs}
+    # Zones: easy below the ceiling (your setting, or 80% of max: about the first ventilatory
+    # threshold, the top of Seiler's zone 1); hard from 90% of max (about the second).
+    easy = num(st.get("hr_easy_max"), 100, 220)
+    if mx and easy and easy >= mx:
+        easy = None
+    return {"hr_max": mx, "hr_rest": rest, "trimp_formula": formula, "needs": needs, "hr_easy_max": easy,
+            "easy_max": easy or (round(0.8 * mx) if mx else None), "hard_min": round(0.9 * mx) if mx else None}
+
+
+def zones(hist, st):
+    """Seconds easy, moderate and hard."""
+    z = [0.0, 0.0, 0.0]
+    for bpm, secs in hist.items():
+        b = int(bpm)
+        z[0 if b < st["easy_max"] else 2 if b >= st["hard_min"] else 1] += secs
+    return [round(v) for v in z]
+
+
+# ---------------------------------------------------------------- race predictor
+# Daniels and Gilbert's equations (Oxygen Power, 1979), behind Daniels' VDOT tables: the oxygen
+# cost of running at a speed, and the share of VO2max you can hold for a given time. A race gives
+# a VDOT; the same VDOT gives the equivalent time at other distances. They assume an all-out
+# effort and training for the distance, so they run optimistic for distances you haven't built to.
+
+def vdot(dist_m, secs):
+    t = secs / 60.0
+    v = dist_m / t
+    vo2 = -4.60 + 0.182258 * v + 0.000104 * v * v
+    share = 0.8 + 0.1894393 * math.exp(-0.012778 * t) + 0.2989558 * math.exp(-0.1932605 * t)
+    return vo2 / share
+
+
+def race_time(vd, dist_m):
+    lo, hi = dist_m / 500.0 * 60, dist_m / 50.0 * 60     # 500 down to 50 m/min
+    for _ in range(80):
+        mid = (lo + hi) / 2
+        if vdot(dist_m, mid) > vd:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+PREDICT = [("5k", "5K", 5000.0), ("10k", "10K", 10000.0), ("half", "Half marathon", 21097.5)]
+RACE_HR_SHARE = 0.85    # average heart rate below this share of max: not an all-out race
+RECENT_DAYS = 120
 
 
 def trimp(hist, st):
@@ -294,6 +415,12 @@ def compute(root=None, today=None):
     facts = load_run_facts(rows, root)
     st = read_settings()
     wx = weather.saved(root)
+    # Full Central Park loops, as the achievements found them (mirror/facts.json, filled after each sync).
+    try:
+        with open(os.path.join(root or mirror.MIRROR_DIR, "facts.json")) as fh:
+            ach = json.load(fh).get("runs", {})
+    except (OSError, ValueError):
+        ach = {}
     today = today or date.today()
     hr_ok = not st["needs"]
 
@@ -307,6 +434,10 @@ def compute(root=None, today=None):
             hist = f["hr_hist"]
             secs = sum(hist.values())
             p["hr_avg"] = round(sum(int(b) * s for b, s in hist.items()) / secs, 1)
+        p["segments"] = f.get("segments") or []
+        p["cp_loop"] = bool(((ach.get(str(r["id"])) or {}).get("places") or {}).get("cp_loop"))
+        if st["easy_max"] and has_hr:
+            p["zones_s"] = zones(f["hr_hist"], st)
         if hr_ok and has_hr:
             # Load from the recorded minutes, scaled up to the whole run if some minutes are missing.
             p["trimp"] = round(trimp(f["hr_hist"], st) * moving / max(f["hr_s"], 1.0), 1)
@@ -348,6 +479,23 @@ def compute(root=None, today=None):
     for rid, sp in spikes(rows).items():
         per[rid]["spike"] = sp
 
+    races = []
+    for r in rows:
+        if not r.get("is_race") or not r.get("duration_s") or r["distance_m"] < 1500:
+            continue
+        p = per[r["id"]]
+        hr_eff = p.get("steady_hr") or p.get("hr_avg")
+        share = hr_eff / st["hr_max"] if hr_eff and st["hr_max"] else None
+        races.append({"id": r["id"], "date": r["date"], "distance_m": r["distance_m"], "secs": r["duration_s"],
+                      "vdot": round(vdot(r["distance_m"], r["duration_s"]), 1), "hr_share": None if share is None else round(share, 3),
+                      "effort": "unknown" if share is None else "race" if share >= RACE_HR_SHARE else "below"})
+    recent = [x for x in races if _day(x["date"]) >= today - timedelta(days=RECENT_DAYS)]
+    predict = None
+    if recent:
+        best = max(recent, key=lambda x: x["vdot"])
+        predict = {"from": best["id"], "date": best["date"], "vdot": best["vdot"], "effort": best["effort"],
+                   "times": [{"key": k, "name": n, "distance_m": d, "secs": round(race_time(best["vdot"], d))} for k, n, d in PREDICT]}
+
     daily = []
     if hr_ok and rows:
         first = _day(rows[0]["date"])
@@ -362,4 +510,7 @@ def compute(root=None, today=None):
     return {"version": VERSION, "computed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "today": today.isoformat(), "settings": st, "ref_hr": ref_hr,
             "long_run": long_run_cap(rows, today), "runs": {str(k): v for k, v in per.items()},
+            "segments": {**{k: {"name": v["name"], "dir": "up", "ref_m": v["ref_m"], "climb_m": v["climb_m"]} for k, v in SEGMENTS.items()},
+                         **{k + "_down": {"name": v["name"], "dir": "down", "ref_m": v["ref_m"], "climb_m": -v["climb_m"]} for k, v in SEGMENTS.items()}},
+            "races": races, "predict": predict,
             "daily": daily}
