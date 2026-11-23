@@ -31,6 +31,8 @@ from Smashrun:
                            (smoothrun/basemap.py), drawn behind a run's route. gzip if asked.
     GET  /achievements     every achievement with what you've earned and your progress
                            (smoothrun/achievements.py; recomputed after each sync)
+    GET  /training         grade-adjusted pace, heart-rate load, fitness and fatigue, pace at
+                           a fixed heart rate and long-run spikes (smoothrun/training.py)
 
 Jobs, writes included, run one at a time on a background thread (the pipeline takes ~1 s with
 the local map, but the Overpass fallback can take minutes). Only recent jobs are kept, in memory.
@@ -56,7 +58,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from smoothrun import achievements, basemap, mirror, pipeline, report, strava, weather
+from smoothrun import achievements, basemap, mirror, pipeline, report, strava, training, weather
 from smoothrun import smashrun as S
 
 HOST = os.environ.get("HOST", "127.0.0.1")
@@ -74,6 +76,7 @@ PLOTS = {"pace.png", "map.png"}
 
 jobs = {}                 # id -> dict, insertion-ordered
 jobs_lock = threading.RLock()   # reentrant: post_replace calls add_job while holding it
+training_lock = threading.Lock()
 work = queue.Queue()
 failures = []             # times of recent wrong passphrases
 strava_states = {}        # OAuth state -> time issued, for the Strava sign-in
@@ -444,6 +447,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.get_runs(path)
         if path.startswith("/streets/"):
             return self.get_streets(path)
+        if path == "/training":
+            try:
+                with training_lock:   # one at a time: it updates a cache file
+                    body = training.compute()
+                return self.send_json(200, body)
+            except Exception:
+                traceback.print_exc()
+                return self.send_json(500, {"error": "The training numbers couldn’t be worked out."})
         if path == "/achievements":
             try:
                 return self.send_json(200, achievements.load())

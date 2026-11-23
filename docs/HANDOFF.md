@@ -193,6 +193,16 @@ stats and plots on it, kept separate from the plan and Smooth features.
   replace can change the ID) to the Strava activity. Strava's API can't edit tracks or delete
   activities, and answers a same-time upload as a duplicate (we record that ID). Races get
   `workout_type=1`. The phone does not post to Strava itself, so there's nothing to clash with.
+- **Training numbers (2026-11-23, branch `training` in both repos):** `smoothrun/training.py`, `GET /training`
+  (Mile Marker proxies `/api/training`). Grade-adjusted pace (Minetti 2002, elevation smoothed over ~100 m;
+  the run page's GAP split column uses the same method in JS), Banister TRIMP load from a per-run
+  heart-rate histogram (cached in `mirror/training_runs.json`, so settings changes are cheap), estimated
+  load for runs without HR, fitness/fatigue (42/7-day EWMA), pace at a reference HR (median steady HR of
+  the last 90 days, to the nearest 5) from the part after 10 min, decoupling (40+ steady min), and the
+  long-run spike check (Frandsen et al. 2025, BJSM: >10% over the longest run in the previous 30 days).
+  Max/resting HR and the Banister weighting are in Settings → About you (`hr_max`, `hr_rest`,
+  `trimp_formula`); without them only GAP and the spike check show. Warm runs (75°F+ or dew point 60°F+)
+  are marked, not corrected. Tests: `python test_training.py`.
 - **Later:** calendar heatmap, backlog sync (also needed for PRs).
 
 ## Smashrun's ten-year limit (learned the hard way, 2026-11-05)

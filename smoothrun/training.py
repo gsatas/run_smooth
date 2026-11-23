@@ -1,0 +1,365 @@
+"""Training metrics for the Stats tab: grade-adjusted pace, heart-rate load, pace at a fixed heart
+rate, and a check on long-run spikes. Computed from the run copy, served at GET /training.
+
+- **Grade-adjusted pace (GAP):** Minetti et al. 2002's energy cost of running on a slope
+  (J/kg/m, grades within ±45%). Each stretch counts as the flat distance that costs the same
+  energy, so a climb counts for more and a descent for less. Elevation is smoothed over ~100 m
+  first, because a few metres of noise on a 10 m step is a steep grade.
+- **Load (TRIMP):** Banister's training impulse: minutes × heart-rate reserve × a·e^(b·reserve),
+  with Banister's published weightings (a=0.64, b=1.92, or a=0.86, b=1.67). Needs max and resting
+  heart rate. Runs without heart rate get an estimate: their minutes × the median load per minute
+  of the 10 nearest runs that have it.
+- **Fitness and fatigue:** exponentially weighted averages of daily load over 42 and 7 days
+  (Banister's impulse-response model, as in TrainingPeaks and Runalyze). Form = fitness − fatigue.
+  A picture of your training, not a forecast: the generic time constants don't fit any one person.
+- **Pace at a fixed heart rate:** from each run's steady part (after the first 10 minutes, which
+  are warm-up and heart-rate lag), grade-adjusted speed per beat above resting. Scaled to a
+  reference heart rate (your typical easy one), it reads as "pace at 145 bpm". Heat raises heart
+  rate at the same effort, so warm runs are marked rather than corrected: no correction is well
+  enough established to apply per degree.
+- **Aerobic decoupling:** how much speed per beat drops from the first half of the steady part to
+  the second (runs with 40+ steady minutes). Under ~5% is the usual sign of being fit for that
+  duration (Friel); heat inflates it.
+- **Long-run spikes:** Frandsen et al. 2025 (BJSM, 5,205 runners): a run more than 10% longer than
+  your longest run in the 30 days before raised overuse injury risk (small spike 10–30%: HR 1.64;
+  moderate 30–100%: 1.52; large >100%: 2.28). Week-to-week change in distance didn't.
+"""
+import json
+import math
+import os
+from datetime import date, datetime, timedelta, timezone
+
+import numpy as np
+
+from smoothrun import mirror, weather
+
+MM_DATA = os.environ.get("MM_DATA", "/data/mile_marker")
+RUN_VERSION = 1       # per-run cache format (training_runs.json)
+VERSION = 1           # GET /training format
+WARMUP_S = 600        # left out of the steady part
+STEADY_MIN_S = 900    # steady time needed for pace at heart rate
+DECOUPLE_MIN_S = 2400
+FORMULAS = {"men": (0.64, 1.92), "women": (0.86, 1.67)}
+SPIKE_LEVELS = [(1.0, "large"), (0.3, "moderate"), (0.1, "small")]
+
+
+# ---------------------------------------------------------------- grade-adjusted pace
+
+def minetti_cost(i):
+    """Energy cost of running at grade i (rise/run), J/kg/m (Minetti et al. 2002)."""
+    i = np.clip(i, -0.45, 0.45)
+    return 155.4 * i**5 - 30.4 * i**4 - 43.3 * i**3 + 46.3 * i**2 + 19.5 * i + 3.6
+
+
+FLAT_COST = 3.6
+
+
+def _series(a):
+    """Moving time (s), distance (m, never decreasing), heart rate and elevation, per point."""
+    keys = a.get("recordingKeys") or []
+    vals = a.get("recordingValues") or []
+    get = lambda k: vals[keys.index(k)] if k in keys else None
+    clock, dist = get("clock"), get("distance")
+    if not clock or not dist or len(clock) < 2:
+        return None
+    n = len(clock)
+    pauses = set(a.get("pauseIndexes") or [])
+    c = np.array([v if isinstance(v, (int, float)) else np.nan for v in clock], dtype=float)
+    c = np.fmax.accumulate(np.nan_to_num(c, nan=0.0))
+    dt = np.diff(c, prepend=c[0])
+    dt[0] = 0.0
+    dt[[i for i in pauses if 0 <= i < n]] = 0.0
+    t = np.cumsum(np.maximum(dt, 0.0))
+    d = np.array([v if isinstance(v, (int, float)) else 0.0 for v in dist], dtype=float) * 1000.0
+    d = np.maximum.accumulate(d)
+
+    def clean(k, lo, hi):
+        v = get(k)
+        if not v:
+            return None
+        arr = np.array([x if isinstance(x, (int, float)) and lo < x < hi else np.nan for x in v], dtype=float)
+        return arr if np.isfinite(arr).any() else None
+
+    hr = None if a.get("isBadHR") else clean("heartRate", 30, 240)
+    elev = None if a.get("isBadElevation") else clean("elevation", -500, 9000)
+    return {"t": t, "dt": dt, "d": d, "hr": hr, "elev": elev}
+
+
+def flat_distance(s, step=10.0, smooth_m=100.0):
+    """Cumulative grade-adjusted distance at each point (m): the flat distance costing the same."""
+    d = s["d"]
+    if s["elev"] is None or d[-1] < 2 * step:
+        return d.copy()
+    ok = np.isfinite(s["elev"])
+    if ok.sum() < 2:
+        return d.copy()
+    du, iu = np.unique(d[ok], return_index=True)
+    eu = s["elev"][ok][iu]
+    if len(du) < 2:
+        return d.copy()
+    grid = np.arange(0.0, d[-1] + step, step)
+    e = np.interp(grid, du, eu)
+    w = max(1, int(round(smooth_m / step)))
+    kernel = np.ones(w) / w
+    pad = np.pad(e, (w // 2, w - 1 - w // 2), mode="edge")
+    e = np.convolve(pad, kernel, mode="valid")
+    grade = np.diff(e) / step
+    factor = minetti_cost(grade) / FLAT_COST
+    cum = np.concatenate([[0.0], np.cumsum(step * factor)])
+    return np.interp(d, grid, cum)
+
+
+# ---------------------------------------------------------------- one run
+
+def run_facts(a):
+    """What a run contributes, independent of your heart-rate settings (cached per run)."""
+    s = _series(a)
+    out = {"v": RUN_VERSION, "updated": a.get("dateUpdatedUTC"), "humidity": mirror._num(a.get("humidity")), "moving_s": None, "gap_s_per_km": None,
+           "hr_hist": None, "hr_s": 0.0, "steady": None, "halves": None}
+    if not s:
+        return out
+    t, d, dt = s["t"], s["d"], s["dt"]
+    moving = float(t[-1])
+    out["moving_s"] = moving
+    fd = flat_distance(s)
+    if fd[-1] > 0 and moving > 0:
+        out["gap_s_per_km"] = round(float(moving / (fd[-1] / 1000.0)), 1)
+    hr = s["hr"]
+    if hr is None:
+        return out
+    good = np.isfinite(hr) & (dt > 0) & (dt < 60)   # a long gap between points is a dropout
+    if not good.any():
+        return out
+    # Seconds at each whole bpm: enough to work out load for any max/resting heart rate later.
+    bpm = np.round(hr[good]).astype(int)
+    hist = {}
+    for b, w in zip(bpm, dt[good]):
+        hist[int(b)] = hist.get(int(b), 0.0) + float(w)
+    out["hr_hist"] = {str(k): round(v, 1) for k, v in sorted(hist.items())}
+    out["hr_s"] = float(dt[good].sum())
+
+    def part(t0, t1):
+        m = good & (t > t0) & (t <= t1)
+        secs = float(dt[m].sum())
+        if secs <= 0:
+            return None
+        i0, i1 = np.searchsorted(t, t0), min(len(t) - 1, np.searchsorted(t, t1))
+        flat = float(fd[i1] - fd[i0])
+        time = float(t[i1] - t[i0])
+        if time <= 0 or flat <= 0:
+            return None
+        return {"s": time, "flat_m": flat, "hr": float(np.average(hr[m], weights=dt[m]))}
+
+    if moving - WARMUP_S >= STEADY_MIN_S:
+        out["steady"] = part(WARMUP_S, moving)
+        if moving - WARMUP_S >= DECOUPLE_MIN_S:
+            mid = (WARMUP_S + moving) / 2
+            out["halves"] = [part(WARMUP_S, mid), part(mid, moving)]
+    return out
+
+
+def load_run_facts(rows, root=None):
+    path = os.path.join(root or mirror.MIRROR_DIR, "training_runs.json")
+    try:
+        with open(path) as fh:
+            cache = json.load(fh)
+    except (FileNotFoundError, ValueError):
+        cache = {}
+    if cache.get("version") != RUN_VERSION:
+        cache = {"version": RUN_VERSION, "runs": {}}
+    out, changed = {}, False
+    for row in rows:
+        key = str(row["id"])
+        hit = cache["runs"].get(key)
+        if not hit or hit.get("updated") != row.get("updated"):
+            try:
+                with open(os.path.join(root or mirror.MIRROR_DIR, "activities", "%d.json" % row["id"])) as fh:
+                    hit = run_facts(json.load(fh))
+            except (OSError, ValueError, KeyError) as e:
+                print("  training: skipping run %s: %s" % (key, e), flush=True)
+                continue
+            cache["runs"][key] = hit
+            changed = True
+        out[row["id"]] = hit
+    if changed:
+        mirror._write_atomic(path, cache)
+    return out
+
+
+# ---------------------------------------------------------------- settings
+
+def read_settings():
+    try:
+        with open(os.path.join(MM_DATA, "settings.json")) as fh:
+            st = json.load(fh)
+    except (OSError, ValueError):
+        st = {}
+    num = lambda v, lo, hi: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and lo <= v <= hi else None
+    mx, rest = num(st.get("hr_max"), 120, 230), num(st.get("hr_rest"), 30, 100)
+    if mx and rest and rest >= mx - 40:
+        rest = None
+    formula = st.get("trimp_formula") if st.get("trimp_formula") in FORMULAS else None
+    needs = [k for k, v in (("hr_max", mx), ("hr_rest", rest), ("trimp_formula", formula)) if v is None]
+    return {"hr_max": mx, "hr_rest": rest, "trimp_formula": formula, "needs": needs}
+
+
+def trimp(hist, st):
+    a, b = FORMULAS[st["trimp_formula"]]
+    mx, rest = st["hr_max"], st["hr_rest"]
+    total = 0.0
+    for bpm, secs in hist.items():
+        x = min(1.0, max(0.0, (int(bpm) - rest) / (mx - rest)))
+        total += secs / 60.0 * x * a * math.exp(b * x)
+    return total
+
+
+# ---------------------------------------------------------------- weather
+
+def dew_point_f(temp_f, rh):
+    """Magnus formula."""
+    if temp_f is None or rh is None or rh <= 0:
+        return None
+    tc = (temp_f - 32) * 5 / 9
+    g = math.log(rh / 100.0) + 17.62 * tc / (243.12 + tc)
+    return (243.12 * g / (17.62 - g)) * 9 / 5 + 32
+
+
+def run_weather(row, wx, act_hum):
+    tf = row["temperature_c"] * 9 / 5 + 32 if row.get("temperature_c") is not None else (wx or {}).get("temp_f")
+    rh = act_hum if act_hum is not None else (wx or {}).get("humidity")
+    dp = dew_point_f(tf, rh)
+    warm = (tf is not None and tf >= 75) or (dp is not None and dp >= 60)
+    return {"temp_f": None if tf is None else round(tf, 1), "dew_f": None if dp is None else round(dp, 1), "warm": warm}
+
+
+# ---------------------------------------------------------------- everything
+
+def _day(iso):
+    return date.fromisoformat(iso[:10])
+
+
+def spike_level(ratio):
+    if ratio is None:
+        return None
+    for edge, name in SPIKE_LEVELS:
+        if ratio - 1 > edge:
+            return name
+    return None
+
+
+def spikes(rows):
+    """Each run against the longest run in the 30 days before it started."""
+    rows = sorted(rows, key=lambda r: r["start"])
+    starts = [datetime.fromisoformat(r["start"]) for r in rows]
+    out = {}
+    for k, r in enumerate(rows):
+        lo = starts[k] - timedelta(days=30)
+        prior = [rows[j] for j in range(k) if lo <= starts[j] < starts[k]]
+        if not prior:
+            out[r["id"]] = {"prior_longest_m": None, "prior_longest_id": None, "ratio": None, "level": None}
+            continue
+        best = max(prior, key=lambda x: x["distance_m"])
+        ratio = r["distance_m"] / best["distance_m"] if best["distance_m"] > 0 else None
+        out[r["id"]] = {"prior_longest_m": best["distance_m"], "prior_longest_id": best["id"],
+                        "ratio": None if ratio is None else round(ratio, 3), "level": spike_level(ratio)}
+    return out
+
+
+def long_run_cap(rows, today):
+    """The longest run in the last 30 days, and 10% over it: the next run's ceiling."""
+    t0 = today - timedelta(days=29)
+    recent = [r for r in rows if t0 <= _day(r["date"]) <= today]
+    if not recent:
+        return None
+    best = max(recent, key=lambda r: r["distance_m"])
+    # Once it drops out of the window, the next longest in the window takes over.
+    return {"id": best["id"], "date": best["date"], "longest_m": best["distance_m"], "cap_m": best["distance_m"] * 1.1,
+            "until": (_day(best["date"]) + timedelta(days=30)).isoformat()}
+
+
+def _ewma(loads, days):
+    k = 1 - math.exp(-1 / days)
+    out, v = [], 0.0
+    for x in loads:
+        v += (x - v) * k
+        out.append(v)
+    return out
+
+
+def compute(root=None, today=None):
+    index = mirror.load(root)
+    rows = [r for r in index["runs"] if not r.get("removed") and r.get("distance_m", 0) > 0
+            and (r.get("type") or "running") == "running"]
+    rows.sort(key=lambda r: r["start"])
+    facts = load_run_facts(rows, root)
+    st = read_settings()
+    wx = weather.saved(root)
+    today = today or date.today()
+    hr_ok = not st["needs"]
+
+    per = {}
+    for r in rows:
+        f = facts.get(r["id"]) or {}
+        moving = f.get("moving_s") or r.get("duration_s") or 0
+        has_hr = bool(f.get("hr_hist")) and f.get("hr_s", 0) >= 0.5 * moving
+        p = {"date": r["date"], "gap_s_per_km": f.get("gap_s_per_km"), "has_hr": has_hr, "moving_s": moving}
+        if has_hr:
+            hist = f["hr_hist"]
+            secs = sum(hist.values())
+            p["hr_avg"] = round(sum(int(b) * s for b, s in hist.items()) / secs, 1)
+        if hr_ok and has_hr:
+            # Load from the recorded minutes, scaled up to the whole run if some minutes are missing.
+            p["trimp"] = round(trimp(f["hr_hist"], st) * moving / max(f["hr_s"], 1.0), 1)
+            sd = f.get("steady")
+            if sd and sd["hr"] > st["hr_rest"] + 10:
+                p["steady_hr"] = round(sd["hr"], 1)
+                p["ef"] = (sd["flat_m"] / sd["s"]) / (sd["hr"] - st["hr_rest"])   # m/s per beat above resting
+        hv = f.get("halves")
+        if has_hr and hv and all(hv):
+            r1, r2 = hv[0]["flat_m"] / hv[0]["s"] / hv[0]["hr"], hv[1]["flat_m"] / hv[1]["s"] / hv[1]["hr"]
+            p["decoupling_pct"] = round((r1 - r2) / r1 * 100, 1)
+        p.update(run_weather(r, wx.get(str(r["id"])), f.get("humidity")))
+        per[r["id"]] = p
+
+    # Estimated load for runs without heart rate: minutes × the median load per minute of the
+    # 10 runs nearest in time that have it.
+    if hr_ok:
+        measured = [(r["id"], _day(r["date"])) for r in rows if "trimp" in per[r["id"]] and per[r["id"]]["moving_s"]]
+        for r in rows:
+            p = per[r["id"]]
+            if "trimp" in p or not measured or not p["moving_s"]:
+                continue
+            d0 = _day(r["date"])
+            near = sorted(measured, key=lambda x: abs((x[1] - d0).days))[:10]
+            rate = float(np.median([per[i]["trimp"] / (per[i]["moving_s"] / 60) for i, _ in near]))
+            p["trimp"] = round(rate * p["moving_s"] / 60, 1)
+            p["trimp_est"] = True
+
+    # Reference heart rate: your typical steady heart rate on easy runs lately, to the nearest 5.
+    def ref_from(since):
+        hrs = [per[r["id"]]["steady_hr"] for r in rows if "steady_hr" in per[r["id"]] and not r.get("is_race") and _day(r["date"]) >= since]
+        return int(5 * round(float(np.median(hrs)) / 5)) if hrs else None
+    ref_hr = ref_from(today - timedelta(days=90)) or ref_from(date.min) if hr_ok else None
+    for p in per.values():
+        ef = p.pop("ef", None)
+        if ef and ref_hr:
+            p["pace_at_ref_s_per_km"] = round(1000 / (ef * (ref_hr - st["hr_rest"])), 1)
+
+    for rid, sp in spikes(rows).items():
+        per[rid]["spike"] = sp
+
+    daily = []
+    if hr_ok and rows:
+        first = _day(rows[0]["date"])
+        loads = {}
+        for r in rows:
+            loads[r["date"]] = loads.get(r["date"], 0.0) + per[r["id"]].get("trimp", 0.0)
+        days = [(first + timedelta(days=k)).isoformat() for k in range((today - first).days + 1)]
+        series = [loads.get(d, 0.0) for d in days]
+        fit, fat = _ewma(series, 42), _ewma(series, 7)
+        daily = [[d, round(x, 1), round(a, 2), round(b, 2)] for d, x, a, b in zip(days, series, fit, fat)]
+
+    return {"version": VERSION, "computed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "today": today.isoformat(), "settings": st, "ref_hr": ref_hr,
+            "long_run": long_run_cap(rows, today), "runs": {str(k): v for k, v in per.items()},
+            "daily": daily}
