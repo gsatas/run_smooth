@@ -34,8 +34,8 @@ import numpy as np
 from smoothrun import mirror, weather
 
 MM_DATA = os.environ.get("MM_DATA", "/data/mile_marker")
-RUN_VERSION = 2       # per-run cache format (training_runs.json)
-VERSION = 2           # GET /training format
+RUN_VERSION = 3       # per-run cache format (training_runs.json)
+VERSION = 3           # GET /training format
 WARMUP_S = 600        # left out of the steady part
 STEADY_MIN_S = 900    # steady time needed for pace at heart rate
 DECOUPLE_MIN_S = 2400
@@ -189,7 +189,8 @@ def flat_distance(s, step=10.0, smooth_m=100.0):
 def run_facts(a):
     """What a run contributes, independent of your heart-rate settings (cached per run)."""
     s = _series(a)
-    out = {"v": RUN_VERSION, "updated": a.get("dateUpdatedUTC"), "humidity": mirror._num(a.get("humidity")), "moving_s": None, "gap_s_per_km": None,
+    place = ", ".join(x for x in (a.get("city"), a.get("state")) if x) or None
+    out = {"v": RUN_VERSION, "updated": a.get("dateUpdatedUTC"), "place": place, "humidity": mirror._num(a.get("humidity")), "moving_s": None, "gap_s_per_km": None,
            "hr_hist": None, "hr_s": 0.0, "steady": None, "halves": None, "segments": [], "cp_loop": None}
     if not s:
         return out
@@ -292,6 +293,89 @@ def zones(hist, st):
         b = int(bpm)
         z[0 if b < st["easy_max"] else 2 if b >= st["hard_min"] else 1] += secs
     return [round(v) for v in z]
+
+
+# ---------------------------------------------------------------- notables
+# For each run and measure: how far back you have to go to find a run that beat it. "Longest
+# run since October 2020", or "ever" if none did. The more runs it beat, the more notable, so
+# that count is the score; a notable needs to beat NOTABLE_MIN runs. A tie doesn't beat.
+NOTABLE_MIN = 5
+
+
+def hr_peak(hist, secs=15):
+    """Max heart rate, ignoring spikes: the highest bpm held (at or above) for `secs` in all."""
+    acc = 0.0
+    for bpm in sorted((int(b) for b in hist), reverse=True):
+        acc += hist[str(bpm)]
+        if acc >= secs:
+            return bpm
+    return None
+
+
+def notables(rows, per, facts):
+    """{run id: [{"m": measure, "since": date or None for ever, "n": runs beaten}], best first}."""
+    def tod(r):
+        return int(r["start"][11:13]) * 60 + int(r["start"][14:16]) if len(r["start"] or "") >= 16 else None
+
+    def pace(r):
+        return r["duration_s"] / r["distance_m"] if r["distance_m"] >= 1000 and r["duration_s"] else None
+
+    def hr(r, key):
+        return per[r["id"]].get(key)
+
+    def cad(r):
+        c = r.get("cadence_avg")
+        return c if c and 60 < c < 120 else None
+
+    # measure: (value of a run or None, larger is better?)
+    measures = {
+        "longest": (lambda r: r["distance_m"], True),
+        "duration": (lambda r: r["duration_s"] or None, True),
+        "fastest": (pace, False),
+        "climb": (lambda r: r.get("elevation_gain_m") or None, True),
+        "earliest": (tod, False),
+        "latest": (tod, True),
+        "warmest": (lambda r: per[r["id"]].get("temp_f"), True),
+        "coldest": (lambda r: per[r["id"]].get("temp_f"), False),
+        "hr_avg_high": (lambda r: hr(r, "hr_avg"), True),
+        "hr_avg_low": (lambda r: hr(r, "hr_avg"), False),
+        "hr_max_high": (lambda r: hr(r, "hr_peak"), True),
+        "hr_max_low": (lambda r: hr(r, "hr_peak"), False),
+        "cadence_high": (cad, True),
+        "cadence_low": (cad, False),
+    }
+    out = {r["id"]: [] for r in rows}
+    for m, (val, bigger) in measures.items():
+        seen = []   # (start, date, value) of earlier runs with this measure
+        for r in rows:
+            v = val(r)
+            if v is None:
+                continue
+            n, since = 0, None
+            for start, d, pv in reversed(seen):
+                if (pv >= v) if bigger else (pv <= v):
+                    since = d
+                    break
+                n += 1
+            if n >= NOTABLE_MIN:
+                out[r["id"]].append({"m": m, "since": since, "n": n})
+            seen.append((r["start"], r["date"], v))
+    # Places: the first run somewhere, or the first there in a long while.
+    last_at = {}
+    for k, r in enumerate(rows):
+        place = (facts.get(r["id"]) or {}).get("place")
+        if not place:
+            continue
+        if k and place not in last_at:
+            out[r["id"]].append({"m": "place", "place": place, "since": None, "n": 10 ** 6})
+        elif place in last_at:
+            j, d = last_at[place]
+            if k - j - 1 >= NOTABLE_MIN and _day(r["date"]) - _day(d) >= timedelta(days=365):
+                out[r["id"]].append({"m": "place", "place": place, "since": d, "n": k - j - 1})
+        last_at[place] = (k, r["date"])
+    for v in out.values():
+        v.sort(key=lambda x: -x["n"])
+    return out
 
 
 # ---------------------------------------------------------------- race predictor
@@ -434,6 +518,7 @@ def compute(root=None, today=None):
             hist = f["hr_hist"]
             secs = sum(hist.values())
             p["hr_avg"] = round(sum(int(b) * s for b, s in hist.items()) / secs, 1)
+            p["hr_peak"] = hr_peak(hist)
         p["segments"] = f.get("segments") or []
         p["cp_loop"] = bool(((ach.get(str(r["id"])) or {}).get("places") or {}).get("cp_loop"))
         if st["easy_max"] and has_hr:
@@ -478,6 +563,9 @@ def compute(root=None, today=None):
 
     for rid, sp in spikes(rows).items():
         per[rid]["spike"] = sp
+
+    for rid, notes in notables(rows, per, facts).items():
+        per[rid]["notables"] = notes
 
     races = []
     for r in rows:

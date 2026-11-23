@@ -81,4 +81,17 @@ up = through((hh["a"], hh["b"]), "2026-11-01T08:00:00-05:00", 20)
 down = through((hh["b"], hh["a"]), "2026-11-01T08:00:00-05:00", 21)
 assert [e["seg"] for e in up] == ["harlem_hill"] and [e["seg"] for e in down] == ["harlem_hill_down"], (up, down)
 assert abs(up[0]["secs"] - 290) < 30 and up[0]["hr_avg"] == 150
+# Notables: the 8th run is the longest since the 1st (beating 6), and the first run somewhere new.
+rows, per, facts = [], {}, {}
+for k, km in enumerate([9, 5, 5, 5, 5, 5, 5, 8, 3]):
+    rid = 100 + k
+    rows.append({"id": rid, "start": "2026-10-%02dT07:00:00" % (k + 1), "date": "2026-10-%02d" % (k + 1), "distance_m": km * 1000.0,
+                 "duration_s": km * 360.0, "elevation_gain_m": None})
+    per[rid], facts[rid] = {}, {"place": "Bradenton, Florida" if k == 7 else "New York, New York"}
+got = T.notables(rows, per, facts)
+longest = [x for x in got[107] if x["m"] == "longest"][0]
+assert longest == {"m": "longest", "since": "2026-10-01", "n": 6}, longest
+assert any(x["m"] == "place" and x["place"] == "Bradenton, Florida" for x in got[107])
+assert not [x for x in got[102] if x["m"] == "longest"]          # ties don't beat
+assert T.hr_peak({"150": 600, "190": 5, "170": 20}) == 170          # a 5 s spike isn't the max
 print("all training tests passed")

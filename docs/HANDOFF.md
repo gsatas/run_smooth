@@ -210,6 +210,10 @@ stats and plots on it, kept separate from the plan and Smooth features.
   (Daniels–Gilbert VDOT from the best race in the last 120 days; a race averaging under 85% of max HR is
   "below race effort" and its predictions are shown as a floor). The user's Bradenton race (2026-11-14) is
   10.57 km as recorded (not a full 10K) and was run "somewhere in between" race and easy effort.
+  **Notables** (Smashrun-style, per run): for each measure (distance, time, pace, climb, earliest/latest
+  start, warmest/coldest, high/low average and max HR, high/low cadence) how far back until a run beat it;
+  shown when it beats 5+ runs, ranked by runs beaten. Max HR ignores spikes (highest bpm held 15 s in
+  total). Also "first run in <place>" (Smashrun's city, state), or the first there in a year+.
   Parked until the user's running watch arrives: resting HR / HRV trends. Weekday-consistency chart: held.
 - **Later:** calendar heatmap, backlog sync (also needed for PRs).
 
