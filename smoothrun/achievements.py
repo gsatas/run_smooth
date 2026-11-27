@@ -27,7 +27,7 @@ from smoothrun import mirror, places, weather
 MILE = 1609.344
 FT = 0.3048
 FACTS_VERSION = 7
-RESULT_VERSION = 9
+RESULT_VERSION = 10
 CATALOG = os.environ.get("ACH_CATALOG",
                          os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                       "achievements", "catalog.json"))
@@ -878,6 +878,110 @@ def NEEDS(rule, *keys):
     return {**rule, "needs": lambda: next((words[k] for k in keys if not CTX.get(k)), None)}
 
 
+# ---------------------------------------------------------------- where you are now
+# Some history rules report a best (the most miles in any week, the longest streak). For those,
+# "now" gives the value as of today too (this week's miles, the streak still alive) and the last
+# day it holds, after which it's 0 unless another run comes in: this week's miles reset on Monday,
+# a streak ends the day after the last run. The page shows both.
+
+def _add_months(ym, k):
+    y, m = ym
+    m += k
+    return (y + (m - 1) // 12, (m - 1) % 12 + 1)
+
+
+def _month_end(ym):
+    y, m = _add_months(ym, 1)
+    return date(y, m, 1) - timedelta(days=1)
+
+
+def _streak_now(ok, cur, step, end, today):
+    """The streak of periods passing ok that's still alive today: it may include the current period
+    (if it already passes) or end at the one before (the current one can still extend it)."""
+    counted = ok(cur)
+    p, n = (cur if counted else step(cur, -1)), 0
+    while ok(p):
+        n += 1
+        p = step(p, -1)
+    until = end(step(cur, 1) if counted else cur)
+    return (n, until) if n and until >= today else (0, None)
+
+
+def _now_days(rs, today):
+    days = set(_days(rs))
+    return _streak_now(lambda d: d in days, today, lambda d, k: d + timedelta(days=k), lambda d: d, today)
+
+
+def _now_weeks(rs, today, n):
+    per = dict(_weeks(rs))
+    return _streak_now(lambda w: per.get(w, 0) >= n, _mon(today), lambda w, k: w + timedelta(days=7 * k),
+                       lambda w: w + timedelta(days=6), today)
+
+
+def _now_weekday(rs, today, wd):
+    days = set(_days(rs))
+    last = today - timedelta(days=(today.weekday() - wd) % 7)   # the latest such weekday, today or before
+    return _streak_now(lambda d: d in days, last, lambda d, k: d + timedelta(days=7 * k), lambda d: d, today)
+
+
+def _now_months(rs, today, ok):
+    return _streak_now(ok, (today.year, today.month), _add_months, _month_end, today)
+
+
+def _now_months_with_runs(rs, today):
+    have = {(_d(r["date"]).year, _d(r["date"]).month) for r in rs}
+    return _now_months(rs, today, lambda ym: ym in have)
+
+
+def _now_growth(rs, today):
+    tot = Counter()
+    for r in rs:
+        tot[(_d(r["date"]).year, _d(r["date"]).month)] += r["miles"]
+    prev = lambda ym: tot.get(_add_months(ym, -1), 0)
+    return _now_months(rs, today, lambda ym: prev(ym) > 0 and tot.get(ym, 0) > prev(ym))
+
+
+def _now_month_weeks(rs, today, n):
+    per = dict(_weeks(rs))
+    return _now_months(rs, today, lambda ym: all(per.get(w, 0) >= n for w in _month_weeks(*ym)))
+
+
+def _now_years(rs, today):
+    years = {_d(r["date"]).year for r in rs}
+    return _streak_now(lambda y: y in years, today.year, lambda y, k: y + k, lambda y: date(y, 12, 31), today)
+
+
+def _now_week(fn):
+    """fn over this week's runs, which holds through Sunday."""
+    def now(rs, today):
+        w = _mon(today)
+        return fn([r for r in rs if _mon(_d(r["date"])) == w]), w + timedelta(days=6)
+    return now
+
+
+def _now_month(fn):
+    def now(rs, today):
+        ym = (today.year, today.month)
+        return fn([r for r in rs if (_d(r["date"]).year, _d(r["date"]).month) == ym]), _month_end(ym)
+    return now
+
+
+def _now_year(fn):
+    def now(rs, today):
+        return fn([r for r in rs if _d(r["date"]).year == today.year]), date(today.year, 12, 31)
+    return now
+
+
+def NOW(rule, now):
+    return {**rule, "now": now}
+
+
+def _today(runs):
+    """Today where the latest run was (its start carries the UTC offset)."""
+    tz = _dt(runs[-1]["start"]).tzinfo if runs else None
+    return datetime.now(tz or timezone.utc).date()
+
+
 # ---------------------------------------------------------------- the rules
 
 def RUN(test, unit="runs"):
@@ -907,19 +1011,21 @@ for aid, mi in (("single_1_6", 1.6), ("single_3", 3), ("single_6", 6), ("single_
     R[aid] = {"kind": "history", "value": _max(_mi2), "unit": "mi", "target": mi}
 
 R.update({
-    "streak_3_days": HIST(_day_streak, "days"), "streak_5_days": HIST(_day_streak, "days"),
-    "weekday_all_7": HIST(_rolling_full_set, "days"),
-    "weekly_3x_3weeks": HIST(lambda rs: _consec_weeks(rs, 3), "weeks"),
-    "weekly_3x_6weeks": HIST(lambda rs: _consec_weeks(rs, 3), "weeks"),
-    "weekly_4x_4weeks": HIST(lambda rs: _consec_weeks(rs, 4), "weeks"),
-    "weekly_5x_5weeks": HIST(lambda rs: _consec_weeks(rs, 5), "weeks"),
-    "weekly_once_year": HIST(lambda rs: _consec_weeks(rs, 1), "weeks"),
-    "weekly_3x_3months": HIST(lambda rs: _consec_months_all_weeks(rs, 3), "months"),
-    "weekly_3x_6months": HIST(lambda rs: _consec_months_all_weeks(rs, 3), "months"),
+    "streak_3_days": NOW(HIST(_day_streak, "days"), _now_days),
+    "streak_5_days": NOW(HIST(_day_streak, "days"), _now_days),
+    "weekday_all_7": NOW(HIST(_rolling_full_set, "days"), _now_days),
+    "weekly_3x_3weeks": NOW(HIST(lambda rs: _consec_weeks(rs, 3), "weeks"), lambda rs, t: _now_weeks(rs, t, 3)),
+    "weekly_3x_6weeks": NOW(HIST(lambda rs: _consec_weeks(rs, 3), "weeks"), lambda rs, t: _now_weeks(rs, t, 3)),
+    "weekly_4x_4weeks": NOW(HIST(lambda rs: _consec_weeks(rs, 4), "weeks"), lambda rs, t: _now_weeks(rs, t, 4)),
+    "weekly_5x_5weeks": NOW(HIST(lambda rs: _consec_weeks(rs, 5), "weeks"), lambda rs, t: _now_weeks(rs, t, 5)),
+    "weekly_once_year": NOW(HIST(lambda rs: _consec_weeks(rs, 1), "weeks"), lambda rs, t: _now_weeks(rs, t, 1)),
+    "weekly_3x_3months": NOW(HIST(lambda rs: _consec_months_all_weeks(rs, 3), "months"), lambda rs, t: _now_month_weeks(rs, t, 3)),
+    "weekly_3x_6months": NOW(HIST(lambda rs: _consec_months_all_weeks(rs, 3), "months"), lambda rs, t: _now_month_weeks(rs, t, 3)),
     "monthly_every_weekend": HIST(_weekend_month, "months"),
-    "distance_growth_3months": HIST(_growth, "months"), "distance_growth_6months": HIST(_growth, "months"),
-    "monday_5": HIST(lambda rs: _consec_weekday(rs, 0), "Mondays"),
-    "friday_5": HIST(lambda rs: _consec_weekday(rs, 4), "Fridays"),
+    "distance_growth_3months": NOW(HIST(_growth, "months"), _now_growth),
+    "distance_growth_6months": NOW(HIST(_growth, "months"), _now_growth),
+    "monday_5": NOW(HIST(lambda rs: _consec_weekday(rs, 0), "Mondays"), lambda rs, t: _now_weekday(rs, t, 0)),
+    "friday_5": NOW(HIST(lambda rs: _consec_weekday(rs, 4), "Fridays"), lambda rs, t: _now_weekday(rs, t, 4)),
     "wednesday_10": HIST(lambda rs: len({r["date"] for r in rs if _d(r["date"]).weekday() == 2}), "Wednesdays"),
     "saturday_10": HIST(lambda rs: len({r["date"] for r in rs if _d(r["date"]).weekday() == 5}), "Saturdays"),
     "sunday_10": HIST(lambda rs: len({r["date"] for r in rs if _d(r["date"]).weekday() == 6}), "Sundays"),
@@ -929,8 +1035,9 @@ R.update({
     "clock_24_hours": HIST(lambda rs: len({_dt(r["start"]).hour for r in rs}), "hours"),
     "runs_100": HIST(len, "runs"), "runs_500": HIST(len, "runs"), "runs_1000": HIST(len, "runs"),
     "active_weeks_50": HIST(lambda rs: len({_mon(_d(r["date"])) for r in rs}), "weeks"),
-    "active_months_12": HIST(_consec_months_with_runs, "months"),
-    "active_years_3": HIST(_consec_years, "years"), "active_years_5": HIST(_consec_years, "years"),
+    "active_months_12": NOW(HIST(_consec_months_with_runs, "months"), _now_months_with_runs),
+    "active_years_3": NOW(HIST(_consec_years, "years"), _now_years),
+    "active_years_5": NOW(HIST(_consec_years, "years"), _now_years),
     "comeback_30days": HIST(_gap, "days"), "comeback_90days": HIST(_gap, "days"),
     # Performance (no PRs yet)
     "negative_split_once": RUN(_negative), "negative_split_three": RUN(_negative),
@@ -1022,9 +1129,11 @@ R.update({
     "distance_band_firsts": {**HIST(_bands, "distances"), "levels": list(range(1, 25))},
     # New York places (smoothrun/places.py)
     "borough_hopper": HIST(lambda rs: len({b for r in rs for b in _pl(r, "boroughs", [])}), "boroughs"),
-    "borough_call": HIST(lambda rs: max((len(v) for v in _boroughs_by(rs, lambda d: d.year).values()), default=0), "boroughs"),
-    "concrete_jungle": HIST(lambda rs: max((len(v & {"Manhattan", "Brooklyn", "Queens"})
-                                            for v in _boroughs_by(rs, _mon).values()), default=0), "boroughs"),
+    "borough_call": NOW(HIST(lambda rs: max((len(v) for v in _boroughs_by(rs, lambda d: d.year).values()), default=0), "boroughs"),
+                        _now_year(lambda rs: len({b for r in rs for b in _pl(r, "boroughs", [])}))),
+    "concrete_jungle": NOW(HIST(lambda rs: max((len(v & {"Manhattan", "Brooklyn", "Queens"})
+                                                for v in _boroughs_by(rs, _mon).values()), default=0), "boroughs"),
+                           _now_week(lambda rs: len({b for r in rs for b in _pl(r, "boroughs", [])} & {"Manhattan", "Brooklyn", "Queens"}))),
     "the_great_escape": RUN(lambda r: _pl(r, "start_borough") == "Manhattan"
                             and any(b != "Manhattan" for b in _pl(r, "boroughs", []))),
     "bridge_troll": HIST(lambda rs: len({b for r in rs for b in _pl(r, "bridges", [])}), "bridges"),
@@ -1069,11 +1178,14 @@ for aid, key, mins in (("5k_sub_30", "5k", 30), ("5k_sub_25", "5k", 25), ("5k_su
                        ("10k_sub_55", "10k", 55), ("half_sub_2h", "half", 120), ("half_sub_90", "half", 90)):
     R[aid] = {**HIST(_best_time(key), "time", lower=True), "target": mins * 60}
 for n in (8, 10, 15, 20):
-    R["monthly_%d_days" % n] = HIST(lambda rs: _per_month(rs, lambda g: len({r["date"] for r in g})), "days")
+    R["monthly_%d_days" % n] = NOW(HIST(lambda rs: _per_month(rs, lambda g: len({r["date"] for r in g})), "days"),
+                                   _now_month(lambda g: len({r["date"] for r in g})))
 for n in (20, 30, 40, 50, 60, 70, 80, 90, 100):
-    R["monthly_%d_miles" % n] = {**HIST(lambda rs: _per_month(rs, lambda g: sum(r["miles"] for r in g)), "mi"), "target": n}
+    R["monthly_%d_miles" % n] = {**HIST(lambda rs: _per_month(rs, lambda g: sum(r["miles"] for r in g)), "mi"), "target": n,
+                                 "now": _now_month(lambda g: sum(r["miles"] for r in g))}
 for n in (10, 15, 20, 25, 30, 35, 40):
-    R["weekly_%d_miles" % n] = {**HIST(lambda rs: _per_week(rs, lambda g: sum(r["miles"] for r in g)), "mi"), "target": n}
+    R["weekly_%d_miles" % n] = {**HIST(lambda rs: _per_week(rs, lambda g: sum(r["miles"] for r in g)), "mi"), "target": n,
+                                "now": _now_week(lambda g: sum(r["miles"] for r in g))}
 
 # Thresholds for rules whose catalog entry has no levels: (value needed), by id.
 TARGETS = {
@@ -1270,11 +1382,12 @@ DETAIL = {
 }
 
 
-def evaluate(catalog, runs, all_runs=None):
+def evaluate(catalog, runs, all_runs=None, today=None):
     """One result per first-cut catalog entry: levels reached (with date and run) and progress.
     Rules marked "all" look at all_runs (every run in the copy) instead of runs."""
     recent = sorted(runs, key=lambda r: r["start"])
     every = sorted(all_runs if all_runs is not None else runs, key=lambda r: r["start"])
+    today = today or _today(every)
     out = []
     for entry in catalog:
         if not entry.get("first_cut"):
@@ -1321,6 +1434,9 @@ def evaluate(catalog, runs, all_runs=None):
                     "earned": earned, "levels": levels if len(levels) > 1 else [],
                     "value": value, "next": nxt, "unit": rule["unit"], "lower": rule.get("lower", False),
                     "needs": missing})
+        if "now" in rule and not missing and runs:
+            cur, until = rule["now"](runs, today)
+            out[-1].update(current=cur, current_until=until.isoformat() if until else None)
         if entry["id"] in DETAIL and not missing and runs:
             try:
                 out[-1]["detail"] = DETAIL[entry["id"]](runs)

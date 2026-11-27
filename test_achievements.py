@@ -282,4 +282,21 @@ got = A.newly_earned(ach((1, 1)), ach((1, 1), (2, 5), (3, 6)), {5})
 assert [(g["level"], g["levels"], g["run"]) for g in got] == [(2, 3, 5)]   # level 3 came from run 6, not this sync
 assert A.newly_earned(ach((1, 1)), ach((1, 1)), {1}) == []                  # already earned before
 
+# --- where you are now, beside the best: this week's miles, the streak still alive
+now_runs = [run(200 + i, "2026-11-%02dT07:00" % d, miles=m) for i, (d, m) in enumerate(
+    [(2, 5), (3, 4), (4, 4), (5, 3),          # week of Nov 2: 16 mi, a 4-day streak
+     (23, 3), (25, 2), (26, 2)])]             # this week (Nov 23): 7 mi; ran yesterday and the day before
+res = {x["id"]: x for x in A.evaluate(CAT, now_runs, today=date(2026, 11, 27))}
+w15 = res["weekly_15_miles"]
+assert w15["value"] == 16 and w15["current"] == 7 and w15["current_until"] == "2026-11-29"
+assert res["streak_3_days"]["value"] == 4 and res["streak_3_days"]["current"] == 2
+assert res["streak_3_days"]["current_until"] == "2026-11-27"           # run today to keep it going
+assert res["monthly_8_days"]["current"] == 7 and res["monthly_8_days"]["current_until"] == "2026-11-30"
+res = {x["id"]: x for x in A.evaluate(CAT, now_runs, today=date(2026, 11, 29))}
+assert res["streak_3_days"]["current"] == 0 and res["streak_3_days"]["current_until"] is None
+assert res["weekly_once_year"]["current"] == 1  # this week; the weeks of Nov 9 and 16 had none
+res = {x["id"]: x for x in A.evaluate(CAT, now_runs, today=date(2026, 12, 1))}
+assert res["weekly_15_miles"]["current"] == 0 and res["active_months_12"]["current"] == 1   # November, December can still count
+assert res["monday_5"]["current"] == 0 and "current" not in res["runs_100"]
+
 print("all achievement tests passed")
