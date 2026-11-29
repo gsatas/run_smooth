@@ -2,7 +2,7 @@
 
 Your own Strava API app (strava.com/settings/api) gives a client ID and secret, saved next to the
 Smashrun token as strava_client_id and strava_client_secret. Connecting once in the browser
-(OAuth, scope activity:write) gives tokens, kept in strava_token.json there and refreshed as
+(OAuth, scope read,activity:read_all,activity:write) gives tokens, kept in strava_token.json there and refreshed as
 needed. Secrets only ever reach curl through its config on stdin (-K -), never its arguments,
 and are never logged.
 
@@ -26,7 +26,9 @@ TOKEN_FILE = os.environ.get("TOKEN_FILE", os.path.expanduser("~/.config/mile_mar
 SECRETS_DIR = os.environ.get("STRAVA_DIR", os.path.dirname(TOKEN_FILE))
 API = "https://www.strava.com/api/v3"
 OAUTH = "https://www.strava.com/oauth"
-SCOPE = "read,activity:write"
+# activity:read_all lets us change a run after posting it (hide it from the home feed, mark a
+# race: Strava answers "Record Not Found" without read access) and see what's already there.
+SCOPE = "read,activity:read_all,activity:write"
 _lock = threading.RLock()
 
 
@@ -121,7 +123,8 @@ def status():
     a = t.get("athlete") or {}
     return {"configured": creds() is not None, "connected": bool(t.get("refresh_token")),
             "athlete": " ".join(filter(None, [a.get("firstname"), a.get("lastname")])) or None,
-            "scope_ok": "activity:write" in (t.get("scope") or "")}
+            "scope_ok": "activity:write" in (t.get("scope") or ""),
+            "read_ok": "activity:read_all" in (t.get("scope") or "")}
 
 
 def authorize_url(redirect_uri, state):
