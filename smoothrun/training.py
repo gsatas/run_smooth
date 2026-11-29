@@ -583,6 +583,15 @@ def compute(root=None, today=None):
         best = max(recent, key=lambda x: x["vdot"])
         predict = {"from": best["id"], "date": best["date"], "vdot": best["vdot"], "effort": best["effort"],
                    "times": [{"key": k, "name": n, "distance_m": d, "secs": round(race_time(best["vdot"], d))} for k, n, d in PREDICT]}
+        # The better of the two: if you've actually run a distance faster in the last 120 days (the
+        # fastest stretch inside any run, as the achievements found it), show that instead.
+        for x in predict["times"]:
+            ran = [((ach.get(str(r["id"])) or {}).get("best") or {}).get(x["key"]) for r in rows]
+            ran = [(t, r) for t, r in zip(ran, rows) if t and _day(r["date"]) >= today - timedelta(days=RECENT_DAYS)]
+            if ran:
+                t, r = min(ran, key=lambda tr: tr[0])
+                if t < x["secs"]:
+                    x.update(secs=round(t), ran={"run": r["id"], "date": r["date"]})
 
     daily = []
     if hr_ok and rows:
