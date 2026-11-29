@@ -54,6 +54,8 @@ with tempfile.TemporaryDirectory() as root:
     assert out["long_run"]["id"] == 13 and out["long_run"]["until"] == "2026-12-20"
     assert abs(out["runs"]["13"]["efficiency"] - 6000 / 2200 * 60 / 145) < 0.03   # needs no HR settings
     assert "efficiency" not in out["runs"]["12"]
+    x = out["runs"]["13"]
+    assert abs(1000 / x["steady_gap_s_per_km"] * 60 / x["steady_hr"] - x["efficiency"]) < 0.005   # the dot sits on its EF
     with open(os.path.join(root, "mm", "settings.json"), "w") as f:
         json.dump({"hr_max": 195, "hr_rest": 55, "trimp_formula": "women"}, f)
     out = T.compute(root=root, today=date(2026, 11, 23))

@@ -538,6 +538,8 @@ def compute(root=None, today=None):
         sd = f.get("steady")
         if has_hr and sd and sd["hr"] > 60:
             p["efficiency"] = round(sd["flat_m"] / sd["s"] * 60 / sd["hr"], 3)
+            p["steady_hr"] = round(sd["hr"], 1)
+            p["steady_gap_s_per_km"] = round(sd["s"] / (sd["flat_m"] / 1000), 1)
         hv = f.get("halves")
         if has_hr and hv and all(hv):
             r1, r2 = hv[0]["flat_m"] / hv[0]["s"] / hv[0]["hr"], hv[1]["flat_m"] / hv[1]["s"] / hv[1]["hr"]
