@@ -17,6 +17,9 @@ rate, and a check on long-run spikes. Computed from the run copy, served at GET 
   reference heart rate (your typical easy one), it reads as "pace at 145 bpm". Heat raises heart
   rate at the same effort, so warm runs are marked rather than corrected: no correction is well
   enough established to apply per degree.
+- **Efficiency factor:** the same steady part's grade-adjusted speed in metres a minute over its
+  average heart rate (Friel's EF, as TrainingPeaks shows it). Higher is fitter; unlike pace at a
+  fixed heart rate it needs no resting heart rate or reference, so it compares across apps.
 - **Aerobic decoupling:** how much speed per beat drops from the first half of the steady part to
   the second (runs with 40+ steady minutes). Under ~5% is the usual sign of being fit for that
   duration (Friel); heat inflates it.
@@ -530,6 +533,11 @@ def compute(root=None, today=None):
             if sd and sd["hr"] > st["hr_rest"] + 10:
                 p["steady_hr"] = round(sd["hr"], 1)
                 p["ef"] = (sd["flat_m"] / sd["s"]) / (sd["hr"] - st["hr_rest"])   # m/s per beat above resting
+        # Efficiency factor (Friel): hill-adjusted speed in m/min over heart rate, after warming up.
+        # Needs no heart-rate settings, so it shows before they're filled in.
+        sd = f.get("steady")
+        if has_hr and sd and sd["hr"] > 60:
+            p["efficiency"] = round(sd["flat_m"] / sd["s"] * 60 / sd["hr"], 3)
         hv = f.get("halves")
         if has_hr and hv and all(hv):
             r1, r2 = hv[0]["flat_m"] / hv[0]["s"] / hv[0]["hr"], hv[1]["flat_m"] / hv[1]["s"] / hv[1]["hr"]

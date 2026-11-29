@@ -52,6 +52,8 @@ with tempfile.TemporaryDirectory() as root:
     assert out["runs"]["12"]["spike"]["level"] is None
     assert out["runs"]["13"]["spike"]["prior_longest_id"] == 12            # only Oct 25 is in the 30 days
     assert out["long_run"]["id"] == 13 and out["long_run"]["until"] == "2026-12-20"
+    assert abs(out["runs"]["13"]["efficiency"] - 6000 / 2200 * 60 / 145) < 0.03   # needs no HR settings
+    assert "efficiency" not in out["runs"]["12"]
     with open(os.path.join(root, "mm", "settings.json"), "w") as f:
         json.dump({"hr_max": 195, "hr_rest": 55, "trimp_formula": "women"}, f)
     out = T.compute(root=root, today=date(2026, 11, 23))
