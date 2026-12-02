@@ -100,6 +100,10 @@ into the log by hand.
   moving time, and the ID link `https://smashrun.com/<userName>/run/<id>` (username from
   `GET /v1/my/userinfo`). Targets: the workout scheduled on the run's date, a workout already
   linked to that run ID (update after smoothing), or a new unplanned run.
+- **GPX preview (2026-12-02):** the Smooth tab's GPX file button smooths someone else's run. The
+  browser parses the GPX and sends only the timed points to `POST /preview-gpx`; the server builds a
+  Smashrun-shaped activity (`gpx_activity`) and runs the same `smooth_result` as a normal preview.
+  Preview only: no backup, no Replace, Strava or logging, and the points are dropped once smoothed.
 - **Token updates:** an expired token (401) shows a clear message in the Smooth tab with an
   Update Smashrun token box: link to https://api.smashrun.com/register (log in, type `client`),
   token and passphrase fields. `POST /token` checks the token against `/my/userinfo` before

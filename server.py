@@ -6,6 +6,10 @@ numbers and plots; it never changes Smashrun. Replace and restore do, and need t
 
     POST /preview          {"link": "<smashrun link or id>"}  -> 202 {"id": "<job id>", ...}
                            or {"latest": true}: your most recent run with a GPS track
+    POST /preview-gpx      {"name", "start": "<local ISO time>", "t": [s], "lat": [deg], "lon": [deg],
+                           "cad": [steps or strides/min, or null]}: someone else's run, read from a
+                           GPX file in the browser. Preview only: nothing is backed up, saved or
+                           written anywhere, and the points are dropped once it's smoothed.
     POST /replace          {"job": "<preview job id>", "passphrase": "...", "force": false}
     POST /restore          {"activity_id": 123, "passphrase": "..."}
     POST /token            {"token": "...", "passphrase": "..."}: check a new Smashrun token and
@@ -154,6 +158,30 @@ def preview(job):
     orig_id = S.original_id_of(original)
     restorable = orig_id is not None and os.path.exists(os.path.join(BACKUP_DIR, "%d_original.json" % orig_id))
 
+    result, new = smooth_result(job, original, "Smashrun %d" % aid)
+    # Kept for a replace: what to upload, and what the run looked like when previewed.
+    job["_new"], job["_bpath"] = new, bpath
+    job["_seen"] = {k: original.get(k) for k in SEEN_KEYS}
+    return dict(result, **{
+        "activity_id": aid,
+        "is_race": bool(original.get("isRace")),
+        "link": run_link(client, aid),
+        "smoothed": orig_id is not None,
+        "warnings": warnings,
+        "blocked": gone or S.too_old(original),   # Smashrun wouldn't take it back: no Replace
+        # Such runs can use the smoothed version in the run copy instead (POST /keep-local).
+        "local_ok": bool(gone or S.too_old(original)) and os.path.exists(
+            os.path.join(mirror.MIRROR_DIR, "activities", "%d.json" % aid)),
+        "smoothed_here": mirror.original_here(aid) is not None,
+        "backup": os.path.basename(bpath),
+        "restorable": restorable,
+        "strava": _strava_info(aid, original.get("startDateTimeLocal")),
+    })
+
+
+def smooth_result(job, original, title):
+    """Smooth an activity and draw the plots. Returns (the numbers every preview shows, the
+    smoothed activity)."""
     job["step"] = "Smoothing the GPS track"
     run = S.to_run(original)
     out = pipeline.run(run.t, run.lat, run.lon, run.cadence, cache_dir=CACHE_DIR)
@@ -171,7 +199,6 @@ def preview(job):
     folder = os.path.join(OUTPUT_DIR, job["id"])
     os.makedirs(folder, exist_ok=True)
     rec_v = np.r_[0, np.diff(rec) / np.maximum(np.diff(run.t), 1e-3)]
-    title = "Smashrun %d" % aid
     report.plot(os.path.join(folder, "pace.png"),
                 SimpleNamespace(t=run.t, speed=rec_v, cadence=run.cadence), out.smoothed, None, title=title)
     plots = ["pace"]
@@ -179,29 +206,13 @@ def preview(job):
         report.plot_map(os.path.join(folder, "map.png"), out.net, out.smoothed, out.match, title=title)
         plots.insert(0, "map")
 
-    # Kept for a replace: what to upload, and what the run looked like when previewed.
-    job["_new"], job["_bpath"] = new, bpath
-    job["_seen"] = {k: original.get(k) for k in SEEN_KEYS}
-
     t = run.t
     old_pauses = original.get("pauseIndexes") or []
     return {
-        "activity_id": aid,
         "start": original.get("startDateTimeLocal"),
         "elapsed_s": float(t[-1] - t[0]),
         "points": int(len(t)),
-        "is_race": bool(original.get("isRace")),
-        "link": run_link(client, aid),
         "duration_s": float(original.get("duration") or 0),
-        "smoothed": orig_id is not None,
-        "warnings": warnings,
-        "blocked": gone or S.too_old(original),   # Smashrun wouldn't take it back: no Replace
-        # Such runs can use the smoothed version in the run copy instead (POST /keep-local).
-        "local_ok": bool(gone or S.too_old(original)) and os.path.exists(
-            os.path.join(mirror.MIRROR_DIR, "activities", "%d.json" % aid)),
-        "smoothed_here": mirror.original_here(aid) is not None,
-        "backup": os.path.basename(bpath),
-        "restorable": restorable,
         "distance": {
             "smashrun_m": float(original.get("distance") or 0) * 1000.0,
             "recorded_m": float(rec[-1]),
@@ -219,8 +230,63 @@ def preview(job):
             "km": {"recorded": split_rows(t, rec, 1000.0), "smoothed": split_rows(new_t, new_track, 1000.0)},
         },
         "plots": plots,
-        "strava": _strava_info(aid, original.get("startDateTimeLocal")),
-    }
+    }, new
+
+
+MAX_GPX_POINTS = 50000
+MAX_GPX_BODY = 2 * 1024 * 1024
+
+
+def gpx_activity(body):
+    """A Smashrun-shaped activity from the points of a GPX file (parsed in the browser), so it can
+    go through the same smoothing as your own runs. Raises ValueError with a message to show."""
+    try:
+        t = np.asarray(body.get("t"), float)
+        lat = np.asarray(body.get("lat"), float)
+        lon = np.asarray(body.get("lon"), float)
+        cad = body.get("cad")
+        cad = None if cad is None else np.asarray([np.nan if x is None else x for x in cad], float)
+    except (TypeError, ValueError):
+        raise ValueError("The file's points couldn't be read.")
+    n = len(t) if t.ndim == 1 else -1
+    if n < 0 or lat.shape != (n,) or lon.shape != (n,) or (cad is not None and cad.shape != (n,)):
+        raise ValueError("The file's points couldn't be read.")
+    if n > MAX_GPX_POINTS:
+        raise ValueError("That track has too many points (%d; the most is %d)." % (n, MAX_GPX_POINTS))
+    start = str(body.get("start") or "")
+    try:
+        datetime.fromisoformat(start)
+    except ValueError:
+        raise ValueError("The file has no usable start time.")
+    bad = ~np.isfinite(lat) | ~np.isfinite(lon) | (np.abs(lat) > 90) | (np.abs(lon) > 180)
+    lat, lon = np.where(bad, np.nan, lat), np.where(bad, np.nan, lon)
+    # Keep points in time order, one per timestamp.
+    tt = np.where(np.isfinite(t), t, -np.inf)
+    keep = np.isfinite(t) & (t > np.r_[-np.inf, np.maximum.accumulate(tt)[:-1]])
+    t, lat, lon = t[keep], lat[keep], lon[keep]
+    cad = cad[keep] if cad is not None else None
+    if np.count_nonzero(np.isfinite(lat)) < 30:
+        raise ValueError("The file doesn't have enough timed GPS points to smooth.")
+    t = t - t[0]
+    # Recorded distance: straight lines between GPS points, as most apps add it up.
+    ok = np.flatnonzero(np.isfinite(lat))
+    step = np.zeros(len(t))
+    r = 6371008.8
+    p1, p2 = np.radians(lat[ok[:-1]]), np.radians(lat[ok[1:]])
+    dl = np.radians(lon[ok[1:]] - lon[ok[:-1]])
+    h = np.sin((p2 - p1) / 2) ** 2 + np.cos(p1) * np.cos(p2) * np.sin(dl / 2) ** 2
+    step[ok[1:]] = 2 * r * np.arcsin(np.sqrt(np.minimum(h, 1.0)))
+    dist = np.cumsum(step)
+    return S.activity_from_track({}, start, t, lat, lon, dist, cadence=cad)
+
+
+def preview_gpx(job):
+    """Smooth a run from a GPX file. Nothing is saved or written; the points are dropped after."""
+    body = job.pop("_points")
+    original = gpx_activity(body)
+    result, _ = smooth_result(job, original, "GPX file")
+    return dict(result, gpx=True, name=str(body.get("name") or "GPX file")[:120], activity_id=None,
+                warnings=[], blocked=None, local_ok=False, restorable=False, smoothed=False, strava=None)
 
 
 def _strava_info(aid, start):
@@ -317,7 +383,7 @@ def post_strava(job):
     return dict(out, activity_id=aid, distance_m=float(a.get("distance") or 0) * 1000.0)
 
 
-RUNNERS = {"preview": (preview, "Smoothing failed"), "strava": (post_strava, "Posting to Strava failed"), "replace": (replace, "The replace failed"),
+RUNNERS = {"preview": (preview, "Smoothing failed"), "gpx": (preview_gpx, "Smoothing failed"), "strava": (post_strava, "Posting to Strava failed"), "replace": (replace, "The replace failed"),
            "restore": (restore, "The restore failed"), "sync": (sync_runs, "The sync failed")}
 
 
@@ -541,13 +607,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
-        if path not in ("/preview", "/replace", "/restore", "/token", "/runs/sync", "/keep-local", "/undo-local",
+        if path not in ("/preview", "/preview-gpx", "/replace", "/restore", "/token", "/runs/sync", "/keep-local", "/undo-local",
                         "/strava/connect", "/strava/exchange", "/strava/disconnect", "/strava/post"):
             return self.send_json(404, {"error": "Not found."})
         if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
             return self.send_json(415, {"error": "Send JSON."})
         length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY:
+        if length > (MAX_GPX_BODY if path == "/preview-gpx" else MAX_BODY):
             return self.send_json(413, {"error": "Request too large."})
         try:
             body = json.loads(self.rfile.read(length) or b"{}")
@@ -555,6 +621,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
         except ValueError:
             return self.send_json(400, {"error": "The request body must be a JSON object."})
+        if path == "/preview-gpx":
+            try:   # check it now, so a bad file is answered straight away
+                gpx_activity(body)
+            except ValueError as e:
+                return self.send_json(400, {"error": str(e)})
+            fields = {k: body.get(k) for k in ("name", "start", "t", "lat", "lon", "cad")}
+            return self.send_json(202, public(add_job("gpx", _points=fields)))
         if path.startswith("/strava/"):
             return self.post_strava(path, body)
         if path == "/replace":
@@ -659,6 +732,8 @@ class Handler(BaseHTTPRequestHandler):
     def post_replace(self, body):
         with jobs_lock:
             p = jobs.get(str(body.get("job") or ""))
+        if p and p["kind"] == "gpx":
+            return self.send_json(409, {"error": "A GPX file's run is a preview only."})
         if not p or p["kind"] != "preview" or p["status"] != "done":
             return self.send_json(404, {"error": "That preview has expired. Run it again."})
         problem = passphrase_problem(body.get("passphrase"))
